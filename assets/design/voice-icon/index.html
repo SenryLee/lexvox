@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>法锤语音输入法 · 输入状态</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f5f2;color:#30242a;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-print-color-adjust:exact}
+main{max-width:1260px;padding:46px 56px;margin:auto}
+header,footer,.bar,.sizes,.sample,.strip,.caption,label,.control,.line{display:flex;align-items:center;justify-content:space-between}
+header{padding-bottom:20px;border-bottom:1px solid #ccbfb9}strong{font-size:19px}strong span{color:#a61c31;font-size:23px;margin-right:12px;letter-spacing:-1px}
+code,small,output{font:12px ui-monospace,Menlo,monospace;letter-spacing:.3px;color:#796c6d}
+h1{font-size:28px;margin:0;letter-spacing:.5px}.bar{margin:28px 0 20px}
+.strip{align-items:stretch;background:white;border-radius:16px;border:1px solid #e4ded8;padding:22px 0;gap:0}
+.state{width:20%;padding:0 22px;border-right:1px solid #ebe6e2}.state:last-child{border:0}
+.sample{height:154px;justify-content:center;background-image:radial-gradient(#eae6e2 .8px,transparent 1px);background-size:10px 10px}
+h2{font-size:17px;letter-spacing:.5px;margin:0}.caption{margin-bottom:15px}small{color:#a22134}
+.sizes{height:68px;justify-content:space-evenly}.size{display:flex;align-items:center;justify-content:end;flex-direction:column;height:80px;gap:8px}
+.size code{font-size:11px}.note{margin:13px 0 19px;text-align:center;color:#746665;font-size:13px;line-height:20px}
+button,select{font:inherit;color:inherit;background:white;border:1px solid #d6ceca;border-radius:8px;cursor:pointer;padding:7px 14px}
+button{display:flex;align-items:center;justify-content:center;gap:8px;min-width:91px;font-weight:500}
+button:hover,select:hover{border-color:#981932}button i{width:9px;height:11px;border:solid #981932;border-width:0 3px}
+button.paused i{width:0;height:0;border:6px solid transparent;border-width:6px 0 6px 10px;border-left-color:#981932}label{gap:8px;font-size:13px;color:#67585b}
+select{padding:6px 8px}.control{gap:18px}.line{gap:20px;color:#75656a}.panel{margin-top:20px;display:flex;align-items:center;justify-content:space-between;background:#352329;color:#fff8eb;border-radius:15px;padding:22px 26px}
+.panel p{margin:5px 0 0;color:#e3c8c7;font-size:13px}.panel .line{color:#f4ded7;gap:28px}.panel .line div{display:flex;align-items:center;gap:10px;font-size:13px}
+footer{margin-top:24px;color:#6a5b5d;font-size:13px}canvas{image-rendering:pixelated}
+@media(max-width:1050px){main{padding:30px 24px}.state{padding:0 12px}.panel .line{gap:14px}}
+@media(max-width:850px){.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));row-gap:26px}.state{width:auto}.bar,.panel,footer{flex-direction:column;align-items:flex-start;gap:16px}.panel .line,.control{flex-wrap:wrap}.control{gap:12px}header code{display:none}main{padding:24px 16px}label{font-size:12px}}
+</style></head>
+<body><main>
+<header><strong><span>LexVox</span>法锤语音输入法</strong><code>03 / 03　　动态图标</code></header>
+<div class="bar"><h1>输入状态</h1>
+<div class="control"><label>帧率<select id="rate"><option value="6">6 FPS</option><option value="12" selected>12 FPS</option><option value="24">24 FPS</option></select></label>
+<label>基础周期<select id="period"><option value=".5">0.5 秒</option><option value="1" selected>1.0 秒</option><option value="1.5">1.5 秒</option><option value="2">2.0 秒</option></select></label>
+<button id="toggle"><i></i>暂停</button></div></div>
+<div class="strip" id="strip"></div>
+<div class="panel"><div><h2>深色托盘</h2><p>加一圈奶白轮廓，保留槌头与状态符号。</p></div><div class="line" id="dark"></div></div>
+<footer><span>下排为实际尺寸，单位为像素。完成与错误在此循环演示，应用中只播放一次。</span><code id="status"></code></footer>
+</main>
+<script>
+const states=[['待机','双眼轻眨，等待触发'],['聆听中','声波随音量起伏'],['识别中','三个光点依次推进'],['已完成','对勾落定，文字已上屏'],['出错','叉号出现，等待处理']];
+const layers={"16":{"body":[["#521525","M2 3h12v1h1v6h-1v1h-12v-1h-1v-6h1Z"],["#521525","M1 2h3v10h-3ZM12 2h3v10h-3ZM0 5h1v4h-1ZM15 5h1v4h-1Z"],["#ED333B","M2 3h1v8h-1ZM13 3h1v8h-1ZM4 4h8v6h-8Z"]],"eyes":[["#FFF3D9","M5 5h1v3h-1ZM4 6h3v1h-3Z"],["#FFF3D9","M10 5h1v3h-1ZM9 6h3v1h-3Z"]]},"24":{"body":[["#521525","M4 5h16v1h1v9h-1v1h-16v-1h-1v-9h1Z"],["#FFF3D9","M5 6h14v9h-14Z"],["#ED333B","M6 7h12v7h-12Z"],["#521525","M1 8h2v5h-2ZM21 8h2v5h-2Z"],["#521525","M3 4h2v1h1v11h-1v1h-2v-1h-1v-11h1Z"],["#ED333B","M3 5h2v11h-2Z"],["#FF6960","M3 5h1v8h-1Z"],["#521525","M19 4h2v1h1v11h-1v1h-2v-1h-1v-11h1Z"],["#ED333B","M19 5h2v11h-2Z"],["#FF6960","M19 5h1v8h-1Z"]],"eyes":[["#FFF3D9","M8 8h2v5h-2ZM7 10h4v1h-4Z"],["#FFF3D9","M14 8h2v5h-2ZM13 10h4v1h-4Z"]]}};
+const red='#ED333B',wine='#981932',cream='#FFF3D9',ink='#521525';
+const strip=document.querySelector('#strip'),dark=document.querySelector('#dark');
+const rate=document.querySelector('#rate'),period=document.querySelector('#period'),toggle=document.querySelector('#toggle');
+const list=[];
+function canvas(state,size,display=size,night=false){
+ const c=document.createElement('canvas');c.width=c.height=size;c.style.width=c.style.height=display+'px';c.setAttribute('aria-label',states[state][0]+' '+size+' 像素');
+ list.push({ctx:c.getContext('2d'),state,size,night});return c
+}
+states.forEach(([name,desc],i)=>{
+ const cell=document.createElement('div');cell.className='state';cell.innerHTML='<div class="caption"><h2>'+name+'</h2><small>0'+(i+1)+'</small></div><div class="sample"></div><p class="note">'+desc+'</p><div class="sizes"></div>';
+ cell.querySelector('.sample').append(canvas(i,24,120));
+ for(const n of [16,24,48]){const slot=document.createElement('div');slot.className='size';slot.append(canvas(i,n));const label=document.createElement('code');label.textContent=n;slot.append(label);cell.lastChild.append(slot)}
+ strip.append(cell);const tray=document.createElement('div');tray.append(canvas(i,24,24,true),name);dark.append(tray)
+})
+const waves=[1,2,4,5,3,2,3,5,4,3,1,2];
+function paint({ctx:g,state:i,size,night},t){
+ const n=size===16?16:24, tiny=n===16,k=size/n, frame=Math.floor(t/[3,1,1,2,2][i]*[36,12,12,24,24][i])%[36,12,12,24,24][i];
+ g.setTransform(k,0,0,k,0,0);g.clearRect(0,0,n,n);
+ const dot=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
+ const base=layers[n],blink=i===0&&frame>=32&&frame<34;
+ if(night){g.fillStyle=cream;for(const [x,y] of [[-1,0],[1,0],[0,-1],[0,1]]){g.save();g.translate(x,y);for(const [,d] of base.body)g.fill(new Path2D(d));g.restore()}}
+ for(const [c,d] of base.body){g.fillStyle=c;g.fill(new Path2D(d))}
+ if(blink || i===4){
+  for(const x of tiny?[5,10]:[9,15]){
+   if(blink)dot(x-1,tiny?6:10,tiny?3:4,1,cream);
+   else{dot(x,tiny?5:8,tiny?1:2,tiny?2:3,cream);dot(x,tiny?8:12,tiny?1:2,1,cream)}
+  }
+ }else for(const [c,d] of base.eyes){g.fillStyle=c;g.fill(new Path2D(d))}
+ const mid=tiny?8:12,y=tiny?13:19,accent=night?cream:wine;
+ if(i===0)dot(mid-2,y,4,1,night?cream:ink);
+ if(i===1)for(let a=-2;a<=2;a++){
+  const h=waves[(frame+2*a+12)%12],h2=tiny?Math.min(4,h):h+1;
+  dot(mid+2*a-(a<=0?1:0),y-Math.floor(h2/2),a===0?2:1,h2,night&&a===0?cream:red)
+ }
+ if(i===2)for(let a=-1;a<=1;a++){const hot=Math.floor(frame/4)===a+1;dot(mid-1+a*3,y-(hot?1:0),2,2,hot?red:(night?cream:'#D7AEA3'))}
+ if(i===3){
+  const points=tiny?[[-3,0],[-2,1],[-1,1],[0,0],[1,-1],[2,-2]]:[[-4,0],[-3,1],[-2,2],[-1,1],[0,0],[1,-1],[2,-2],[3,-3]];
+  for(const [dx,dy] of points.slice(0,(frame+1)*2))dot(mid+dx,y+dy,tiny?1:2,tiny?1:2,accent)
+ }
+ if(i===4){
+  let range=tiny?2:3;
+  for(let a=-range;a<=range;a++){dot(mid+a-1,y+a,tiny?1:2,1,night?cream:red);if(frame>=2)dot(mid-a-1,y+a,tiny?1:2,1,night?cream:red)}
+ }
+}
+let paused=matchMedia('(prefers-reduced-motion: reduce)').matches,elapsed=400,last=performance.now(),tick=-1;
+function render(){const f=Math.floor(elapsed*Number(rate.value)/1000);if(f===tick)return;tick=f;const t=f/Number(rate.value)/Number(period.value);list.forEach(c=>paint(c,t))}
+function sync(){toggle.innerHTML='<i></i>'+(paused?'播放':'暂停');toggle.classList.toggle('paused',paused);document.querySelector('#status').textContent=rate.value+' FPS　/　'+Number(period.value).toFixed(1)+' s';tick=-1;render()}
+function loop(now){if(!paused)elapsed+=Math.max(0,now-last);last=now;render();requestAnimationFrame(loop)}
+toggle.onclick=()=>{paused=!paused;sync()};rate.onchange=period.onchange=sync;sync();requestAnimationFrame(loop)
+</script></body></html>
