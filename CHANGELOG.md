@@ -1,0 +1,52 @@
+# Changelog
+
+本文件按 SemVer 记录法锤语音输入法（LexVox）各阶段已完成交付与已知限制，口径与 `docs/spec.md` 及各验证报告（`docs/v0-verification.md`–`docs/v5-release-report.md`）一致，不夸大未真机验证项。
+
+## [0.1.1] - 2026-12-30
+
+### 新增与变更（V5：内置模型打包与最终验收）
+- **内置默认中文模型进包（spec §4.5.1 / §4.5.6）**：将 V1 已锁定并校验的 `tinyasr-zh` 全套 4 个文件（`zh.tzf.gz`、`silero_vad.onnx.gz`、`tinylid.bin.gz`、`tinypar.tpar.gz`，合计 43,778,111 字节 / 43.78 MB）连同 `manifest.json` 与 `SHA256SUMS` 打入 `LexVox.app/Contents/Resources/models/builtin/`。
+- **可重复 macOS 打包脚本（`scripts/package-macos.sh`）**：
+  - 版本号改为从根 `Cargo.toml` `[workspace.package]` 单一来源读取，`Info.plist`、构建清单与 `.dmg`/`.zip` 文件名同步为 `0.1.1`；
+  - 支持 `LEXVOX_BUILTIN_MODEL_DIR` 环境变量与 `--model-dir` 参数覆盖源模型目录，缺目录、缺文件或校验和不符时立即失败退出，绝不产出缺模型安装包；
+  - 复制前后逐文件核对字节大小与 SHA-256，校验无执行位权限，并写入 `Contents/Resources/build-manifest.json`（绑定应用版本、TinyASR API v10 与锁定 rev、词库 commit、模型 HF rev 与文件哈希）及 `Contents/Resources/licenses/` 第三方许可署名文件；
+  - 为 `Info.plist` 补充 `NSMicrophoneUsageDescription` 与 `NSAppleEventsUsageDescription` 隐私用途说明；
+  - 在全部模型与资源落位后执行 `codesign --force --deep --sign -` ad-hoc 签名并经 `codesign --verify --deep --strict` 校验，生成 `dist/LexVox-0.1.1-macos-arm64.dmg`（49.52 MB）与 `dist/LexVox-0.1.1-macos-arm64.zip`（48.06 MB），旧版 `0.1.0` 产物保留未覆盖。
+- **测试与干净环境验收**：
+  - `lexvox-models` 新增 2 项内置模型测试（空用户目录加载与重扫稳定性、单字节篡改拒绝），全工作区测试增至 **71 项全绿**；
+  - 完成隔离 `HOME` 下独立拷贝 `.app`、从 `0.1.1` `.dmg` 解包启动、以及单字节篡改内置文件拒绝不崩溃三组实机验证；复跑 V2/V3 法律句文件音频端到端冒烟无回归（内置模型冷加载 `559 ms`，L1 首字预览延迟 `658.0 ms`）。
+
+### 已知限制与未真机验证项
+- **macOS 签名与公证**：当前仅本地 ad-hoc 签名，未经 Apple Developer ID 签名与公证，跨机分发前需正规签名公证。
+- **macOS 真机硬件/权限项待负责人补验**：授权态 `CGEventPost` 直键入 TextEdit、密码框（`IsSecureEventInputEnabled`）拦截、真实物理 Fn / Option+Space 键拦截与首次检测、真实人声麦克风长时录音与正式 CER 评估、登录重启触发 LaunchAgent。
+- **Windows 平台**：仅通过 `x86_64-pc-windows-msvc` 交叉编译检查（零警告），尚未在 Windows 真机链接、打包与运行，**不声称 Windows 当前可用**。
+- **首版产品边界（spec D1）**：不支持句内中英混说；粤语与英语模型包需经用户模型文件夹热拔插放入，未内置。
+
+---
+
+## [0.1.0] - 2026-12-29 ~ 2026-12-30
+
+### V0（M0 骨架、L1 模型加载器与 G1 内存门禁）
+- 建立 9 个 workspace crate 骨架（`lexvox-{core,asr,models,audio,hotkey,inject,lexicon,store,app}`）与 `.gitignore`（排除 `dist/`、`/target/` 与四类压缩模型权重）。
+- 落地 `lexvox-models`（L1）：内置/用户双目录扫描、散包模板复用、`manifest.json` 校验、9 个原因码及中文文案、1 秒稳定等待防慢拷贝误载、`ModelSlot` 五步切换回滚（12 项夹具测试通过）。
+- 落地 `lexvox-app` 原生托盘、五态悬浮窗与设置窗基础壳层，完成 G1 空闲稳态 RSS 采样（中位 `38.90 MB`，低于 Tier 1 `≤80 MB` 目标），并落地初版 `scripts/package-macos.sh`（无内置模型）。
+
+### V1（TinyASR 引擎接入与中文流式基准）
+- `lexvox-asr` 直连锁定提交 `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` 的 `tinyasr`（API v10，Apache-2.0），保留 `AsrEngine` / `EngineKind` 非 TinyASR 隔离位。
+- 下载并校验 HF `TelegramMessenger/TinyASR@0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239` 中文包（74.56M 参数，无 `eou_head.*`），完成 Apple M1 Pro 流式基准（推荐 `low_cpu=true`：RTF `0.1189–0.2040`，稳态 RSS `115.70–164.97 MB`，L1 约 `666 ms`）。
+
+### V2（音频采集、热键状态机与悬浮窗流式预览管线）
+- `lexvox-audio` 落地 `AudioSource` 统一抽象、`CpalMicSource`（CoreAudio/WASAPI）、重采样、10 秒环形缓冲与可替换 `WavFileSource`；
+- `lexvox-hotkey` 落地 `HoldOrToggle`（300 ms）/ `PushToTalk` / `Toggle` 状态机、防抖宽限、`KeyboardProbe`、`SimulatedTrigger` 与 macOS `CGEventTap` / Windows `WH_KEYBOARD_LL`；
+- `lexvox-core` 落地双通道 VAD 端点（EOU + 1.6s 静音兜底）、120s 软上限自动续段与待上屏 FIFO 队列；悬浮窗明确区分「预览中」与「已定稿待上屏」，实测 L1 `656.0 ms`、稳态 RSS 中位 `171.95 MB`。
+
+### V3（法律词库、32 短语偏置、纠错润色、平台上屏与存储）
+- `scripts/sync-legal-terms.py` 同步 `chinese-legal-terms@37352d17`（23,762 词 / 17 板块，CC BY 4.0）并编译为 `assets/lexicon/legal-terms.tsv`；
+- `lexvox-lexicon` 落地 32 短语分层解码偏置（严守 `MAX_PHRASES=32`）、基于 `pinyin`（MIT）的同音/受控近音法律纠错、英文专名别名四防线（spec §6.6）、法律条号数字还原（保日期/案号/金额/日常量词原貌）；
+- `lexvox-inject` 落地 macOS `CGEventPost` + 密码框拦截 + 无权限剪贴板降级，以及 Windows `SendInput` + UIPI / 剪贴板实现（交叉编译通过）；
+- `lexvox-store` 落地配置、用户词表、黑名单与审计四文本 JSONL 存储；文件音频实测「赠予」→「赠与」、「第356条」→「第三百五十六条」及无权限剪贴板降级与审计落盘。
+
+### V4（设置窗口九页 37 项设置全接真）
+- 设置窗口全部九页（通用、聆听、识别与模型、词表、输入与上屏、录音时长、缓存与历史、高级、关于）共 37 项控件全部接入真实持久化存储与运行时热更新路径；
+- 新增配置损坏自动备份回落默认值、五维录音缓存清理规则、脱敏诊断日志导出、本地转写脚本（transcription hook）、macOS LaunchAgent / Windows HKCU Run 开机启动及完整开源许可署名；
+- 修复 macOS 未授麦克风权限前 `cpal` 枚举阻塞启动的问题；`crates/lexvox-app/src/` 「即将推出」占位清零（零命中），测试增至 69 项全绿。
