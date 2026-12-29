@@ -13,7 +13,7 @@ pub mod queue;
 pub mod runtime;
 pub mod vad;
 
-pub use dispatch::{DrainSummary, InjectionDispatcher};
+pub use dispatch::{DrainSummary, InjectionDispatcher, run_transcription_hook};
 pub use pipeline::{
     DictationCoordinator, HARD_DURATION_LIMIT_SECS, PipelineConfig, PipelineError, PipelinePhase,
     PipelineSnapshot, PreviewDisplayMode, SOFT_DURATION_LIMIT_SECS, SOFT_LIMIT_WARNING_SECS,

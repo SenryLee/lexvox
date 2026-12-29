@@ -60,6 +60,10 @@ pub struct Package {
     pub id: String,
     pub display_name: String,
     pub default_lang: String,
+    pub languages: Vec<String>,
+    pub total_bytes: u64,
+    pub license_name: String,
+    pub source_revision: String,
     pub files: Vec<PathBuf>,
     checksums: Vec<String>,
     pub(crate) location: Location,
@@ -192,10 +196,15 @@ impl Location {
         if matches!(self, Self::Loose { .. }) && !matched {
             return Err(ManifestInvalid);
         }
+        let total_bytes: u64 = manifest.files.iter().map(|e| e.size_bytes).sum();
         Ok(Package {
             id: manifest.id,
             display_name: manifest.display_name,
             default_lang: manifest.default_lang,
+            languages: manifest.languages,
+            total_bytes,
+            license_name: manifest.license.name,
+            source_revision: manifest.source.revision,
             files: paths,
             checksums: manifest
                 .files

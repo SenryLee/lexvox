@@ -36,6 +36,15 @@ impl TriggerKey {
             Self::WinCtrlSpace => "Ctrl + Space",
         }
     }
+
+    /// 当前编译平台可选的触发键预设列表（macOS: Fn / Option+Space；Windows: Right Ctrl / Ctrl+Space）。
+    pub fn platform_presets() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::WinRightCtrl, Self::WinCtrlSpace]
+        } else {
+            &[Self::MacFn, Self::MacOptionSpace]
+        }
+    }
 }
 
 /// 激活方式（spec §2.3 第 3 点：默认 Hold-or-Toggle 300ms）。
@@ -137,6 +146,14 @@ impl TriggerStateMachine {
 
     pub fn config(&self) -> TriggerConfig {
         self.cfg
+    }
+
+    /// 热更新触发模式与防抖参数（设置页改激活方式或长按判定时间后立即生效）。
+    pub fn set_config(&mut self, cfg: TriggerConfig) {
+        self.cfg = cfg;
+        if matches!(cfg.mode, ActivationMode::PushToTalk) {
+            self.toggle_locked = false;
+        }
     }
 
     pub fn is_toggle_locked(&self) -> bool {

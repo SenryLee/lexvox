@@ -20,7 +20,7 @@ pub use state::{
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -61,7 +61,7 @@ impl HotkeyBackendStatus {
 #[derive(Clone)]
 pub struct SimulatedTrigger {
     tx: mpsc::Sender<RawKeyEvent>,
-    primary: TriggerKey,
+    primary: Arc<Mutex<TriggerKey>>,
     started_at: Instant,
 }
 
@@ -70,9 +70,13 @@ impl SimulatedTrigger {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn current_primary(&self) -> TriggerKey {
+        *self.primary.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn press(&self) {
         let _ = self.tx.send(RawKeyEvent::TriggerDown {
-            key: self.primary,
+            key: self.current_primary(),
             at_ms: self.now_ms(),
         });
     }
@@ -86,7 +90,7 @@ impl SimulatedTrigger {
 
     pub fn release(&self) {
         let _ = self.tx.send(RawKeyEvent::TriggerUp {
-            key: self.primary,
+            key: self.current_primary(),
             at_ms: self.now_ms(),
         });
     }
@@ -101,12 +105,10 @@ impl SimulatedTrigger {
     /// 模拟短点（切换锁定 / 再次点按停录）。
     pub fn tap(&self) {
         let t = self.now_ms();
-        let _ = self.tx.send(RawKeyEvent::TriggerDown {
-            key: self.primary,
-            at_ms: t,
-        });
+        let key = self.current_primary();
+        let _ = self.tx.send(RawKeyEvent::TriggerDown { key, at_ms: t });
         let _ = self.tx.send(RawKeyEvent::TriggerUp {
-            key: self.primary,
+            key,
             at_ms: t + 20,
         });
     }
@@ -117,12 +119,20 @@ impl SimulatedTrigger {
             at_ms: self.now_ms(),
         });
     }
+
+    /// 向热键通道注入任意原始按键事件（用于键盘检测与自动化测试）。
+    pub fn send_raw(&self, event: RawKeyEvent) {
+        let _ = self.tx.send(event);
+    }
 }
 
 /// 热键控制器：统一收拢平台全局监听与模拟触发入口。
 pub struct HotkeyController {
+    tx: mpsc::Sender<RawKeyEvent>,
     rx: mpsc::Receiver<RawKeyEvent>,
     sim: SimulatedTrigger,
+    started_at: Instant,
+    simulated_only: bool,
     status: HotkeyBackendStatus,
     stop_flag: Arc<AtomicBool>,
     _guard: Option<Box<dyn PlatformGuard>>,
@@ -138,16 +148,24 @@ impl HotkeyController {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let sim = SimulatedTrigger {
             tx: tx.clone(),
-            primary,
+            primary: Arc::new(Mutex::new(primary)),
             started_at,
         };
 
-        let (status, guard) =
-            start_platform_listener(primary, fallback, tx, started_at, Arc::clone(&stop_flag));
+        let (status, guard) = start_platform_listener(
+            primary,
+            fallback,
+            tx.clone(),
+            started_at,
+            Arc::clone(&stop_flag),
+        );
 
         Self {
+            tx,
             rx,
             sim,
+            started_at,
+            simulated_only: false,
             status,
             stop_flag,
             _guard: guard,
@@ -160,19 +178,44 @@ impl HotkeyController {
         let started_at = Instant::now();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let sim = SimulatedTrigger {
-            tx,
-            primary,
+            tx: tx.clone(),
+            primary: Arc::new(Mutex::new(primary)),
             started_at,
         };
         Self {
+            tx,
             rx,
             sim,
+            started_at,
+            simulated_only: true,
             status: HotkeyBackendStatus::SimulatedOnly {
                 reason: reason.into(),
             },
             stop_flag,
             _guard: None,
         }
+    }
+
+    /// 热重新绑定主键与备用键（停掉旧平台钩子并按新键位重启监听，设置页改键后立即生效）。
+    pub fn rebind(&mut self, primary: TriggerKey, fallback: TriggerKey) -> HotkeyBackendStatus {
+        *self.sim.primary.lock().unwrap_or_else(|e| e.into_inner()) = primary;
+        if self.simulated_only {
+            return self.status.clone();
+        }
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self._guard = None;
+        let next_stop = Arc::new(AtomicBool::new(false));
+        let (status, guard) = start_platform_listener(
+            primary,
+            fallback,
+            self.tx.clone(),
+            self.started_at,
+            Arc::clone(&next_stop),
+        );
+        self.stop_flag = next_stop;
+        self.status = status.clone();
+        self._guard = guard;
+        status
     }
 
     pub fn status(&self) -> &HotkeyBackendStatus {

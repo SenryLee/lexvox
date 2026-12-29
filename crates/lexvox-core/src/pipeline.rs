@@ -4,6 +4,7 @@ use crate::{
 };
 use lexvox_asr::{AsrEvent, AsrModel, AsrSession, DEFAULT_BEAM, SessionOptions, Word, join_words};
 use lexvox_audio::{AudioFrame, AudioRingBuffer, TARGET_SAMPLE_RATE};
+use lexvox_hotkey::ProbeVerdict;
 use lexvox_lexicon::PostProcessor;
 use lexvox_store::AuditRecord;
 use std::{error::Error, fmt, sync::Arc};
@@ -140,6 +141,20 @@ pub struct PipelineSnapshot {
     pub latest_audit: Option<AuditRecord>,
     /// 当前会话实际送入 TinyASR 的解码偏置短语数（严格 ≤32）。
     pub active_bias_phrase_count: usize,
+    /// 当前热键监听状态摘要（改键热重载后自动刷新）。
+    pub hotkey_status: String,
+    /// 是否正在执行首次启动/手动键盘事件探测。
+    pub probe_active: bool,
+    /// 键盘探测剩余毫秒数。
+    pub probe_remaining_ms: u64,
+    /// 最近一次键盘事件探测结论。
+    pub probe_verdict: Option<ProbeVerdict>,
+    /// 录音缓存写入代数（每次落盘后自增，供 UI 刷新占用统计）。
+    pub cache_generation: u64,
+    /// 审计历史变更代数（每次新增/删除/清空后自增，供 UI 刷新列表）。
+    pub audit_generation: u64,
+    /// 最近一次录音缓存落盘错误（若非空供缓存页提示）。
+    pub last_cache_error: Option<String>,
 }
 
 /// 纯同步确定性听写协调器：可直接用真实 `TinyAsrModel` 或测试 Mock 模型驱动，无需线程或真等 120 秒。
@@ -269,6 +284,13 @@ impl<'m> DictationCoordinator<'m> {
             last_injection_error: None,
             latest_audit: None,
             active_bias_phrase_count: self.active_bias_phrase_count,
+            hotkey_status: String::new(),
+            probe_active: false,
+            probe_remaining_ms: 0,
+            probe_verdict: None,
+            cache_generation: 0,
+            audit_generation: 0,
+            last_cache_error: None,
         }
     }
 

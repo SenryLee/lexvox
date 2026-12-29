@@ -1,7 +1,13 @@
 use crate::queue::PendingCommitQueue;
 use lexvox_inject::{InjectionConfig, InjectionMode, TextInjector};
 use lexvox_store::{AuditHistoryStore, AuditRecord, now_unix_ms};
-use std::sync::Arc;
+use std::{
+    io::{Read, Write},
+    process::{Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// 单次排空待上屏队列的结果摘要。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,6 +25,9 @@ pub struct InjectionDispatcher {
     lang: String,
     lexicon_version: String,
     audit_store: Option<AuditHistoryStore>,
+    history_enabled: bool,
+    hook_enabled: bool,
+    hook_path: String,
     audit_records: Vec<AuditRecord>,
     injected_count: usize,
     last_injected_text: String,
@@ -38,6 +47,9 @@ impl InjectionDispatcher {
             lang: lang.into(),
             lexicon_version: lexicon_version.into(),
             audit_store: None,
+            history_enabled: true,
+            hook_enabled: false,
+            hook_path: String::new(),
             audit_records: Vec::new(),
             injected_count: 0,
             last_injected_text: String::new(),
@@ -52,6 +64,36 @@ impl InjectionDispatcher {
 
     pub fn set_injection_config(&mut self, cfg: InjectionConfig) {
         self.injection_cfg = cfg;
+    }
+
+    pub fn set_lang(&mut self, lang: impl Into<String>) {
+        self.lang = lang.into();
+    }
+
+    pub fn set_history_config(&mut self, enabled: bool, max_entries: usize) {
+        self.history_enabled = enabled;
+        if let Some(store) = self.audit_store.as_mut() {
+            let _ = store.set_max_entries(max_entries);
+        }
+    }
+
+    pub fn set_transcription_hook(&mut self, enabled: bool, path: impl Into<String>) {
+        self.hook_enabled = enabled;
+        self.hook_path = path.into();
+    }
+
+    pub fn clear_audit_history(&mut self) {
+        self.audit_records.clear();
+        if let Some(store) = self.audit_store.as_mut() {
+            let _ = store.clear();
+        }
+    }
+
+    pub fn delete_audit_record(&mut self, id: u64) {
+        self.audit_records.retain(|r| r.id != id);
+        if let Some(store) = self.audit_store.as_mut() {
+            let _ = store.delete(id);
+        }
     }
 
     pub fn injection_config(&self) -> &InjectionConfig {
@@ -95,7 +137,17 @@ impl InjectionDispatcher {
         };
 
         while let Some(front) = queue.peek_next_mut() {
-            let text_to_inject = front.after_polish.clone();
+            let mut text_to_inject = front.after_polish.clone();
+            if self.hook_enabled
+                && !self.hook_path.trim().is_empty()
+                && let Ok(rewritten) = run_transcription_hook(
+                    self.hook_path.trim(),
+                    &text_to_inject,
+                    Duration::from_secs(3),
+                )
+            {
+                text_to_inject = rewritten;
+            }
             match self.injector.inject(&text_to_inject, &self.injection_cfg) {
                 Ok(_outcome) => {
                     let item = queue.pop_next().expect("刚 peek 到的队头必然存在");
@@ -150,11 +202,60 @@ impl InjectionDispatcher {
     }
 
     fn record_audit(&mut self, record: AuditRecord) {
-        let saved = if let Some(store) = self.audit_store.as_mut() {
+        let saved = if self.history_enabled
+            && let Some(store) = self.audit_store.as_mut()
+        {
             store.append(record.clone()).unwrap_or(record)
         } else {
             record
         };
         self.audit_records.push(saved);
+    }
+}
+
+/// 执行用户本地转写脚本（spec §7.4 transcription hook）：stdin 传入文本、stdout 读回，超时或失败回退原文。
+pub fn run_transcription_hook(
+    script_path: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut child = Command::new(script_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动脚本失败：{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("脚本退出码异常：{status}"));
+                }
+                let mut buf = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut buf);
+                }
+                let trimmed = buf.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    return Err("脚本返回空文本，已回退原文".into());
+                }
+                return Ok(trimmed.to_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("脚本执行超时，已回退原文".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("等待脚本状态失败：{e}")),
+        }
     }
 }
