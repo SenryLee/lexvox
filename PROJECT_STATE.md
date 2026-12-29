@@ -3,8 +3,8 @@
 > 跨对话事实源：任何新对话/新会话动手前先读本文件，再读 `docs/spec.md`（定稿 v1.0）。两文件口径一致，如有冲突以 spec 定稿为准并立即修正本文件。
 
 - 最后更新：2026-12-29
-- 当前阶段：**spec 定稿完成，无代码、无 Cargo 工程**
-- 仓库：远程 `lexvox`（GitHub 公开仓），分支 `main`
+- 当前阶段：**M0 骨架切片**，L1 夹具已验证，G1 尚缺 Windows 真机数据。详见 [V0 验证报告](docs/v0-verification.md)。
+- 仓库：远程 `lexvox`（GitHub 公开仓），本切片分支 `feat/v0-scaffold`，基于 `main` 的 `a0a5632`。
 
 ## 1. 项目概览
 
@@ -16,7 +16,7 @@
 - 形态：「悬浮窗预览流式 + 逐句上屏、已上屏不回改」；中文包每批约 640ms，步进体感。
 - **首版不支持句内中英混杂**；兜底只有句边界语种切换（单活动模型串行换包）与已登记英文专名别名纠错层。未登记句内英文不支持，文案明示。
 - 模型热拔插：用户模型文件夹放模型 → 自动发现 → 校验 → 可启用；内置中文模型随安装包封装。
-- 内存极小为核心目标：单活动模型常驻，空闲 RSS 目标 ≤80MB（Tier 1），识别中 ≤220MB（均为目标值待实测）。
+- 内存极小为核心目标：单活动模型常驻，空闲 RSS 目标 ≤80MB（Tier 1），识别中 ≤220MB（真实模型待测）。
 
 ## 2. 当前版本与产物
 
@@ -24,8 +24,8 @@
 |---|---|
 | `docs/spec.md` | **v1.0 定稿**（D1–D10 已拍板，§16 决策记录；含 §4.5 模型热拔插设计） |
 | `PROJECT_STATE.md` | 本文件，与 spec 同步 |
-| `README.md` / `.gitignore` | 初始版，未改动（`.gitignore` 待技术栈落地后补充，属 coding write 任务） |
-| 代码 / Cargo 工程 | **不存在**，尚未进入 coding write 阶段 |
+| `.gitignore` | 已排除 Cargo 构建目录和四类压缩模型数据 |
+| 代码 / Cargo 工程 | §12.1 九个 crate。仅 `lexvox-models`、`lexvox-app` 有实现，另七个为占位 |
 
 ## 3. 决策记录摘要（全文见 spec §16）
 
@@ -73,14 +73,14 @@
 
 ## 6. 构建与测试入口
 
-**尚未建立**（无代码阶段）。coding write 时按下列口径建立并回填本节：
+在工作区根目录执行。
 
-- 构建：`cargo build --release`（workspace 根）；平台 trait 分 crate 见 spec §12.1。
-- 测试：`cargo test`（单元/集成）；基准程序入口随 V1 任务建立（spec §3.4 测量法）。
-- 模型准备：首次开发时按 spec §4.5.6 从 HF（TelegramMessenger/TinyASR）下载三语种包与共享件，校验和对照 manifest；内置打包脚本属 V0 任务。
+- 构建和启动空壳用 `cargo build --release`、`cargo run --release -p lexvox-app`。关闭设置窗后可从托盘或悬浮窗重新打开，从托盘退出。
+- 运行全部测试用 `cargo test`，聚焦加载器用 `cargo test -p lexvox-models`。夹具在临时目录生成，无需准备任何真实模型。
+- macOS 交叉检查用 `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`，需要先安装该 Rust 目标。Windows 链接和运行待真机验证。
 
 ## 7. 风险与下一步
 
-主要风险（详见 spec §16 残余风险）：TinyASR 为 2026-12-17 新发布项目（锁 rev + vendor + trait 隔离；fork 触发条件与季度基准复测已定稿）；流式 greedy 与二遍 CER 差距未测（V1）；egui 空壳 RSS 未测（G1 门禁）；双平台上屏兼容矩阵未真机验（V5/V9）。
+当前风险为 G1 双平台 RSS 仍缺 Windows 真机样本，TinyASR 锁定、真实包冒烟与性能基准、双平台上屏兼容矩阵均未验证。
 
-下一步：负责人确认进入 coding write 后，按 §5 队列从 V0 + L1 + G1 并行最前置门禁开工；开工前先补 `.gitignore`（Rust 目标目录等）属 V0 范围。
+下一步需在 Windows 真机构建并采样，补齐 V0 平台 trait、双平台 CI 和内置模型打包验证。M0 尚未整体验收。
