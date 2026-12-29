@@ -308,6 +308,207 @@ pub fn keycap(ui: &mut egui::Ui, label: &str) {
         });
 }
 
+/// 胶囊拨动开关（对齐 settings.html `.switch`，激活态使用主操作深红 `#BF2336`）。
+pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(38.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if *on {
+        if response.hovered() {
+            PRIMARY_ACTION_HOVER
+        } else {
+            PRIMARY_ACTION
+        }
+    } else if response.hovered() {
+        Color32::from_rgb(0xB4, 0xB0, 0xAE)
+    } else {
+        Color32::from_rgb(0xC8, 0xC5, 0xC3)
+    };
+    let radius = rect.height() * 0.5;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius as u8), bg);
+    let knob_r = 8.5;
+    let knob_x = if *on {
+        rect.right() - radius
+    } else {
+        rect.left() + radius
+    };
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, Color32::WHITE);
+    response
+}
+
+/// 分段单选控件（对齐 settings.html `.seg`），返回是否有变更。
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0xF0, 0xEE, 0xEB))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(val, label) in options {
+                    let active = *current == val;
+                    let fg = if active { TEXT_PRIMARY } else { TEXT_NAV_ICON };
+                    let font = if active {
+                        font_medium(FONT_CONTROL)
+                    } else {
+                        font_regular(FONT_CONTROL)
+                    };
+                    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+                    let desired = Vec2::new((galley.size().x + 20.0).ceil(), 28.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+                    if active {
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(7),
+                            BG_MAIN,
+                            Stroke::new(1.0, Color32::from_rgb(0xE6, 0xE0, 0xDB)),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(7), BG_NAV_HOVER);
+                    }
+                    let text_pos = Pos2::new(
+                        rect.center().x - galley.size().x * 0.5,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, fg);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() && !active {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// 危险操作按钮（清空缓存 / 清空历史 / 删除），红字浅边强调。
+pub fn danger_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let fg = if enabled { STATUS_BAD_FG } else { TEXT_MUTED };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_medium(FONT_CONTROL), fg);
+    let desired = Vec2::new((galley.size().x + 22.0).ceil(), 30.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = enabled && resp.hovered();
+    let bg = if !enabled {
+        BG_PANEL_SUBTLE
+    } else if hovered {
+        STATUS_BAD_BG
+    } else {
+        BG_CONTROL
+    };
+    let border = if enabled {
+        STATUS_BAD_FG.linear_multiply(0.35)
+    } else {
+        BORDER_LINE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(RADIUS_CONTROL),
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 列表行内紧凑按钮（26px 高度）。
+pub fn compact_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let fg = if primary {
+        if enabled {
+            TEXT_ON_PRIMARY
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185)
+        }
+    } else if enabled {
+        TEXT_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_medium(FONT_CAPTION), fg);
+    let desired = Vec2::new((galley.size().x + 16.0).ceil(), 26.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = enabled && resp.hovered();
+    let (fill, stroke) = if primary {
+        let bg = if !enabled {
+            PRIMARY_ACTION.linear_multiply(0.55)
+        } else if hovered {
+            PRIMARY_ACTION_HOVER
+        } else {
+            PRIMARY_ACTION
+        };
+        (bg, Stroke::new(1.0, PRIMARY_ACTION_BORDER))
+    } else {
+        let bg = if !enabled {
+            BG_PANEL_SUBTLE
+        } else if hovered {
+            BG_CONTROL_HOVER
+        } else {
+            BG_CONTROL
+        };
+        (bg, Stroke::new(1.0, BORDER_CONTROL))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Glyph {
     General,

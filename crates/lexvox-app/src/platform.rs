@@ -1,0 +1,471 @@
+//! 平台原生系统能力封装：
+//! - 开机启动登录项（macOS `~/Library/LaunchAgents/com.lexvox.app.plist` 真实注册/注销与回读；
+//!   Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 经 `advapi32` FFI 交叉编译就绪，真机待验）；
+//! - 系统权限设置页跳转（麦克风 / 辅助功能）；
+//! - 系统文件管理器打开文件夹；
+//! - 录音起停短提示音；
+//! - 原生文件/目录选择对话框（与可测路径输入框组成双模式，避免无头环境阻塞）。
+
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+#[cfg(any(target_os = "macos", test))]
+use std::fs;
+
+#[cfg(any(target_os = "macos", test))]
+pub const LAUNCH_AGENT_LABEL: &str = "com.lexvox.app";
+
+/// 系统隐私设置目标页。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemSettingsPane {
+    Microphone,
+    Accessibility,
+}
+
+/// 原生文件/目录选择器类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilePickKind {
+    Directory {
+        title: String,
+    },
+    OpenFile {
+        title: String,
+    },
+    SaveFile {
+        title: String,
+        default_name: String,
+    },
+}
+
+/// 打开系统文件管理器定位指定目录。
+pub fn open_folder(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open").arg(path).status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("open 返回 {status}")));
+        }
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe").arg(path).spawn()?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// 打开系统权限设置页（麦克风 / 辅助功能）。
+pub fn open_system_settings(pane: SystemSettingsPane) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = match pane {
+            SystemSettingsPane::Microphone => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            SystemSettingsPane::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+        };
+        let status = Command::new("open")
+            .arg(url)
+            .status()
+            .map_err(|e| format!("无法打开系统设置：{e}"))?;
+        if !status.success() {
+            return Err(format!("打开系统设置返回异常状态：{status}"));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let uri = match pane {
+            SystemSettingsPane::Microphone => "ms-settings:privacy-microphone",
+            SystemSettingsPane::Accessibility => "ms-settings:easeofaccess",
+        };
+        Command::new("cmd")
+            .args(["/C", "start", "", uri])
+            .spawn()
+            .map_err(|e| format!("无法打开 Windows 设置：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = pane;
+        Err("当前操作系统暂不支持自动跳转系统设置".into())
+    }
+}
+
+/// 播放录音开始/结束短提示音（非阻塞，失败静默忽略绝不影响录音主链）。
+pub fn play_chime(is_start: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let sound = if is_start {
+            "/System/Library/Sounds/Tink.aiff"
+        } else {
+            "/System/Library/Sounds/Pop.aiff"
+        };
+        if Path::new(sound).is_file() {
+            let _ = Command::new("afplay").arg(sound).spawn();
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        let kind = if is_start { 0x0000_0040 } else { 0x0000_0000 };
+        unsafe {
+            MessageBeep(kind);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = is_start;
+    }
+}
+
+/// 在指定 LaunchAgents 目录中写入/移除 macOS LaunchAgent plist（便于单测在临时目录校验而不污染用户目录）。
+#[cfg(any(target_os = "macos", test))]
+pub fn set_launch_agent_in_dir(
+    agents_dir: &Path,
+    exe_path: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    let plist_path = agents_dir.join(format!("{LAUNCH_AGENT_LABEL}.plist"));
+    if !enabled {
+        if plist_path.exists() {
+            fs::remove_file(&plist_path)
+                .map_err(|e| format!("移除开机启动项 {} 失败：{e}", plist_path.display()))?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(agents_dir)
+        .map_err(|e| format!("创建 LaunchAgents 目录失败：{e}"))?;
+    let exe_escaped = xml_escape(&exe_path.to_string_lossy());
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+    );
+    fs::write(&plist_path, plist)
+        .map_err(|e| format!("写入开机启动项 {} 失败：{e}", plist_path.display()))?;
+    Ok(())
+}
+
+/// 回读指定 LaunchAgents 目录中的开机启动项注册状态。
+#[cfg(any(target_os = "macos", test))]
+pub fn is_launch_agent_in_dir(agents_dir: &Path) -> bool {
+    let plist_path = agents_dir.join(format!("{LAUNCH_AGENT_LABEL}.plist"));
+    fs::read_to_string(&plist_path)
+        .map(|s| s.contains(LAUNCH_AGENT_LABEL) && s.contains("<key>RunAtLoad</key>") && s.contains("<true/>"))
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 回读当前系统的开机启动注册状态。
+pub fn is_launch_at_login_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        env::home_dir()
+            .map(|h| is_launch_agent_in_dir(&h.join("Library/LaunchAgents")))
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        windows_autostart::is_enabled()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+/// 真实注册或注销系统开机启动登录项。
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::home_dir().ok_or_else(|| "无法定位用户主目录".to_owned())?;
+        let agents_dir = home.join("Library/LaunchAgents");
+        let exe = env::current_exe().map_err(|e| format!("无法获取当前应用路径：{e}"))?;
+        set_launch_agent_in_dir(&agents_dir, &exe, enabled)
+    }
+    #[cfg(windows)]
+    {
+        let exe = env::current_exe().map_err(|e| format!("无法获取当前应用路径：{e}"))?;
+        windows_autostart::set_enabled(&exe, enabled)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = enabled;
+        Err("当前平台暂不支持开机启动注册".into())
+    }
+}
+
+/// 调用平台原生文件/目录选择对话框（应在后台线程调用，避免阻塞 UI 渲染循环）。
+pub fn pick_path_blocking(kind: FilePickKind) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = match kind {
+            FilePickKind::Directory { title } => format!(
+                "POSIX path of (choose folder with prompt \"{}\")",
+                applescript_escape(&title)
+            ),
+            FilePickKind::OpenFile { title } => format!(
+                "POSIX path of (choose file with prompt \"{}\")",
+                applescript_escape(&title)
+            ),
+            FilePickKind::SaveFile {
+                title,
+                default_name,
+            } => format!(
+                "POSIX path of (choose file name with prompt \"{}\" default name \"{}\")",
+                applescript_escape(&title),
+                applescript_escape(&default_name)
+            ),
+        };
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("无法调用系统文件选择器：{e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("-128") || stderr.contains("canceled") || stderr.contains("取消") {
+                return Ok(None);
+            }
+            return Err(format!("系统文件选择器未能打开：{stderr}"));
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if selected.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(selected)))
+        }
+    }
+    #[cfg(windows)]
+    {
+        let ps_script = match kind {
+            FilePickKind::Directory { title } => format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.SelectedPath }}",
+                ps_escape(&title)
+            ),
+            FilePickKind::OpenFile { title } => format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+                ps_escape(&title)
+            ),
+            FilePickKind::SaveFile {
+                title,
+                default_name,
+            } => format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{}'; $d.FileName = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+                ps_escape(&title),
+                ps_escape(&default_name)
+            ),
+        };
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &ps_script])
+            .output()
+            .map_err(|e| format!("无法调用 Windows 文件选择器：{e}"))?;
+        if !out.status.success() {
+            return Err("Windows 文件选择器返回异常".into());
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if selected.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(selected)))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = kind;
+        Err("当前环境不支持原生文件对话框，请直接在路径输入框中输入路径".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(windows)]
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+#[cfg(windows)]
+mod windows_autostart {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path};
+
+    type HKEY = *mut c_void;
+    const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            h_key: HKEY,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut HKEY,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: HKEY,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: HKEY,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(h_key: HKEY, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(h_key: HKEY) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE_NAME: &str = "LexVox";
+
+    pub fn is_enabled() -> bool {
+        let subkey = to_wide(RUN_SUBKEY);
+        let name = to_wide(VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+        };
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return false;
+        }
+        let mut val_type = 0u32;
+        let mut size = 0u32;
+        let query = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        query == ERROR_SUCCESS && size > 2
+    }
+
+    pub fn set_enabled(exe_path: &Path, enabled: bool) -> Result<(), String> {
+        let subkey = to_wide(RUN_SUBKEY);
+        let name = to_wide(VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return Err(format!("无法打开 Windows 启动项注册表键（错误码 {rc}）"));
+        }
+        let op_rc = if enabled {
+            let quoted = format!("\"{}\"", exe_path.display());
+            let data = to_wide(&quoted);
+            let byte_len = (data.len() * 2) as u32;
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const u8,
+                    byte_len,
+                )
+            }
+        } else {
+            let del = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+            // ERROR_FILE_NOT_FOUND (2) 视作已注销
+            if del == 2 { ERROR_SUCCESS } else { del }
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if op_rc != ERROR_SUCCESS {
+            return Err(format!("写入 Windows 开机启动注册表失败（错误码 {op_rc}）"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_launch_agent_plist_registers_reads_back_and_unregisters() {
+        let dir = env::temp_dir().join(format!(
+            "lexvox-launch-agent-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = PathBuf::from("/Applications/LexVox.app/Contents/MacOS/lexvox-app");
+
+        assert!(!is_launch_agent_in_dir(&dir));
+        set_launch_agent_in_dir(&dir, &fake_exe, true).expect("应成功写入 LaunchAgent plist");
+        assert!(is_launch_agent_in_dir(&dir));
+
+        let raw = fs::read_to_string(dir.join(format!("{LAUNCH_AGENT_LABEL}.plist"))).unwrap();
+        assert!(raw.contains("/Applications/LexVox.app/Contents/MacOS/lexvox-app"));
+        assert!(raw.contains("<key>RunAtLoad</key>"));
+
+        set_launch_agent_in_dir(&dir, &fake_exe, false).expect("应成功移除 LaunchAgent plist");
+        assert!(!is_launch_agent_in_dir(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -2,37 +2,47 @@
 
 mod assets;
 mod floating;
+mod platform;
 mod settings;
 mod theme;
 mod voice_icon;
 
 use assets::BrandTextures;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, ViewportBuilder, ViewportCommand};
-use lexvox_asr::{AsrEngine, AsrModel, LoadOptions, ModelFiles, TinyAsrEngine};
-use lexvox_audio::{AudioSource, CpalMicSource, WavFileSource, check_microphone_permission};
+use lexvox_asr::{
+    AsrEngine, AsrModel, LoadOptions, ModelFiles, TINYASR_LOCKED_REV, TinyAsrEngine,
+    tinyasr_api_version,
+};
+use lexvox_audio::{
+    AudioSource, CpalMicSource, InputDeviceInfo, MicPermissionStatus, WavFileSource,
+    check_microphone_permission, list_input_devices,
+};
 use lexvox_core::{
     AudioSourceFactory, PipelineConfig, PipelineHandle, PipelinePhase, PipelineRuntime,
-    PipelineSnapshot, PreviewDisplayMode, RuntimeServices,
+    PipelineSnapshot, PreviewDisplayMode, RuntimeServices, VadConfig,
 };
-use lexvox_hotkey::{HotkeyController, TriggerConfig, TriggerKey};
-use lexvox_inject::{InjectionMode, PlatformInjector, TextInjector};
-use lexvox_lexicon::PostProcessor;
+use lexvox_hotkey::{ActivationMode, HotkeyController, ProbeVerdict, TriggerConfig};
+use lexvox_inject::{InjectionMode, PermissionStatus, PlatformInjector, TextInjector};
+use lexvox_lexicon::{LEXICON_SOURCE_COMMIT, LegalLexicon, LexiconStats, PostProcessor};
 use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
 use lexvox_store::{
-    AuditHistoryStore, BlacklistStore, ConfigStore, DEFAULT_HISTORY_LIMIT, StoreDirs,
-    UserLexiconStore,
+    ActivationModeSetting, AppConfig, AudioCacheStore, AuditHistoryStore, AuditRecord,
+    BlacklistStore, CacheEntry, CacheUsage, ConfigStore, DiagnosticLogger, LogLevel, StoreDirs,
+    UserLexiconStore, format_bytes, resolve_cache_dir, validate_writable_dir,
 };
-use settings::{SettingsModel, Tab};
+use platform::FilePickKind;
+use settings::{SettingAction, SettingsModel, SettingsUiState, Tab, from_hotkey_key, to_hotkey_key};
 use std::{
     env,
     error::Error,
     fs, io,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, OnceLock, mpsc},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuItem},
@@ -46,8 +56,9 @@ struct LaunchArgs {
     trailing_silence_ms: u64,
     auto_trigger: bool,
     no_settings: bool,
-    low_cpu: bool,
-    threads: usize,
+    initial_tab: Option<Tab>,
+    low_cpu: Option<bool>,
+    threads: Option<usize>,
     simulated_hotkey: bool,
     exit_after_done_ms: Option<u64>,
     pause_after_partial_ms: Option<u64>,
@@ -64,8 +75,9 @@ impl Default for LaunchArgs {
             trailing_silence_ms: 1_200,
             auto_trigger: false,
             no_settings: false,
-            low_cpu: true,
-            threads: default_asr_threads(),
+            initial_tab: None,
+            low_cpu: None,
+            threads: None,
             simulated_hotkey: false,
             exit_after_done_ms: None,
             pause_after_partial_ms: None,
@@ -80,6 +92,44 @@ fn default_asr_threads() -> usize {
     thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(4)
+}
+
+fn effective_threads(cfg_threads: usize) -> usize {
+    if cfg_threads == 0 {
+        default_asr_threads()
+    } else {
+        cfg_threads.clamp(1, 32)
+    }
+}
+
+fn build_trigger_config(cfg: &AppConfig) -> TriggerConfig {
+    let mode = match cfg.listen.activation_mode {
+        ActivationModeSetting::PushToTalk => ActivationMode::PushToTalk,
+        ActivationModeSetting::Toggle => ActivationMode::Toggle,
+        ActivationModeSetting::HoldOrToggle => ActivationMode::HoldOrToggle {
+            hold_threshold_ms: cfg.listen.hold_threshold_ms.clamp(100, 1500),
+        },
+    };
+    TriggerConfig {
+        mode,
+        ..TriggerConfig::default()
+    }
+}
+
+fn build_pipeline_config(cfg: &AppConfig) -> PipelineConfig {
+    let vad = VadConfig {
+        auto_stop_on_silence: cfg.duration.auto_stop_on_silence,
+        auto_stop_silence_ms: cfg.duration.auto_stop_silence_secs.clamp(5, 30) * 1000,
+        ..VadConfig::default()
+    };
+    PipelineConfig {
+        lang: cfg.models.default_lang.clone(),
+        low_cpu: cfg.engine.low_cpu,
+        soft_limit_ms: cfg.duration.soft_limit_secs.clamp(10, 600) * 1000,
+        auto_continue_on_soft_limit: cfg.duration.auto_continue,
+        vad,
+        ..PipelineConfig::default()
+    }
 }
 
 fn parse_launch_args() -> LaunchArgs {
@@ -102,16 +152,21 @@ fn parse_launch_args() -> LaunchArgs {
             }
             "--auto-trigger" => cfg.auto_trigger = true,
             "--no-settings" => cfg.no_settings = true,
+            "--tab" => {
+                if let Some(v) = args.next() {
+                    cfg.initial_tab = Tab::from_cli_name(&v);
+                }
+            }
             "--low-cpu" => {
                 if let Some(v) = args.next() {
-                    cfg.low_cpu = matches!(v.as_str(), "1" | "true" | "yes");
+                    cfg.low_cpu = Some(matches!(v.as_str(), "1" | "true" | "yes"));
                 }
             }
             "--threads" => {
                 if let Some(v) = args.next()
                     && let Ok(n) = v.parse::<usize>()
                 {
-                    cfg.threads = n.max(1);
+                    cfg.threads = Some(n.max(1));
                 }
             }
             "--simulated-hotkey" => cfg.simulated_hotkey = true,
@@ -456,34 +511,51 @@ fn tray() -> Result<TrayIcon, Box<dyn Error + Send + Sync>> {
         .build()?)
 }
 
-fn open_folder(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let status = Command::new("open").arg(path).status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!("open 返回 {status}")));
-        }
-    }
-    #[cfg(windows)]
-    {
-        Command::new("explorer.exe").arg(path).spawn()?;
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug)]
+enum PickTarget {
+    LexiconPath,
+    CacheDir,
+    DiagExport,
+    HookScript,
 }
 
 enum Event {
     Menu(MenuEvent),
     Scanned(Vec<Row>),
-    ModelLoaded { label: String, load_ms: u64 },
+    ModelLoaded {
+        id: String,
+        label: String,
+        builtin: bool,
+        load_ms: u64,
+    },
     ModelLoadFailed(String),
     Pipeline(Box<PipelineSnapshot>),
+    PathPicked {
+        target: PickTarget,
+        result: Result<Option<PathBuf>, String>,
+    },
 }
 
 struct Shell {
     _tray: TrayIcon,
     launch: LaunchArgs,
+    store_dirs: StoreDirs,
+    config_store: ConfigStore,
+    config_recovery_notice: String,
+    user_lexicon_store: UserLexiconStore,
+    blacklist_store: BlacklistStore,
+    audit_records: Vec<AuditRecord>,
+    last_audit_generation: u64,
+    last_cache_generation: u64,
+    cache_usage: CacheUsage,
+    cache_entries: Vec<CacheEntry>,
+    diag_logger: DiagnosticLogger,
+    lexicon_stats: LexiconStats,
+    all_sectors: Vec<String>,
     dirs: ModelDirs,
     model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>>,
+    preferred_mic: Arc<Mutex<Option<String>>>,
+    injector: Arc<dyn TextInjector>,
     pipeline: PipelineHandle,
     events: mpsc::Receiver<Event>,
     event_tx: mpsc::Sender<Event>,
@@ -491,11 +563,17 @@ struct Shell {
     rows: Vec<Row>,
     settings_open: bool,
     tab: Tab,
+    ui_state: SettingsUiState,
     scanning: bool,
     model_loading: bool,
+    active_model_id: Option<String>,
     active_model_label: String,
+    active_model_builtin: Option<bool>,
     hotkey_status_text: String,
     audio_status_text: String,
+    mic_permission: MicPermissionStatus,
+    accessibility_permission: PermissionStatus,
+    input_devices: Vec<InputDeviceInfo>,
     message: String,
     textures: BrandTextures,
     voice_state: VoiceState,
@@ -523,6 +601,72 @@ impl Shell {
             .map(|err| format!("无法创建模型目录，请检查权限。{err}"))
             .unwrap_or_default();
 
+        // 加载本地存储（损坏时自动备份并回落默认值，绝不丢词表与历史）
+        let store_dirs = if let Some(custom) = &launch.data_dir {
+            StoreDirs::new(custom)
+        } else {
+            StoreDirs::platform()?
+        };
+        let _ = store_dirs.ensure_all();
+        let (mut config_store, recovery_opt) = ConfigStore::load_or_recover(store_dirs.config_path());
+        let config_recovery_notice = recovery_opt.unwrap_or_default();
+
+        // 回读真实系统开机启动状态以保证界面与系统一致
+        config_store.get_mut().general.launch_at_login = platform::is_launch_at_login_enabled();
+        if let Some(mode_override) = launch.inject_mode {
+            config_store.get_mut().injection.mode = mode_override;
+        }
+        if let Some(low_cpu_override) = launch.low_cpu {
+            config_store.get_mut().engine.low_cpu = low_cpu_override;
+        }
+        if let Some(threads_override) = launch.threads {
+            config_store.get_mut().engine.threads = threads_override;
+        }
+        let app_cfg = config_store.get().clone();
+
+        // 若启用「退出时清除」，启动时亦确保缓存目录为空（spec §9.2）
+        let cache_store = AudioCacheStore::from_config(&store_dirs, &app_cfg.cache);
+        let _ = cache_store.clear_on_exit_if_enabled(&app_cfg.cache);
+        let cache_usage = cache_store.usage();
+        let cache_entries = cache_store.list_entries();
+
+        let diag_logger =
+            DiagnosticLogger::new(store_dirs.diagnostic_log_path(), app_cfg.advanced.log_level);
+        diag_logger.log(
+            LogLevel::Info,
+            "app",
+            &format!(
+                "LexVox v{} 启动，TinyASR API v{}，数据目录 {}",
+                env!("CARGO_PKG_VERSION"),
+                tinyasr_api_version(),
+                store_dirs.root.display()
+            ),
+        );
+
+        let user_lexicon_store = UserLexiconStore::open(store_dirs.user_lexicon_path())
+            .unwrap_or_else(|_| UserLexiconStore::open(store_dirs.user_lexicon_path()).unwrap());
+        let blacklist_store = BlacklistStore::open(store_dirs.blacklist_path())
+            .unwrap_or_else(|_| BlacklistStore::open(store_dirs.blacklist_path()).unwrap());
+        let audit_store = AuditHistoryStore::open(
+            store_dirs.audit_history_path(),
+            app_cfg.history.max_entries,
+        )
+        .ok();
+        let audit_records = audit_store
+            .as_ref()
+            .map(|s| s.records().to_vec())
+            .unwrap_or_default();
+
+        let builtin_lex = LegalLexicon::load_builtin();
+        let lexicon_stats = builtin_lex.stats();
+        let all_sectors = builtin_lex.sectors().to_vec();
+        let post_processor = Arc::new(PostProcessor::new(
+            builtin_lex,
+            user_lexicon_store.entries().to_vec(),
+            blacklist_store.entries().to_vec(),
+            app_cfg.lexicon.clone(),
+        ));
+
         let (tx, events) = mpsc::channel();
         let (rescan, requests) = mpsc::sync_channel(1);
         let notify = {
@@ -538,8 +682,11 @@ impl Shell {
         MenuEvent::set_event_handler(Some(move |event| menu_notify(Event::Menu(event))));
 
         let model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>> = Arc::new(ModelSlot::new());
+        let preferred_mic = Arc::new(Mutex::new(app_cfg.listen.mic_device.clone()));
+        let mic_permission = check_microphone_permission();
+        let input_devices = list_input_devices();
 
-        // 音频源工厂：默认接入 cpal 系统麦克风，传入 `--audio-file` 时切换为文件音频源。
+        // 音频源工厂：默认接入 cpal 系统/指定麦克风，传入 `--audio-file` 时切换为文件音频源。
         let (audio_status_text, source_factory): (String, AudioSourceFactory) =
             if let Some(wav_path) = launch.audio_file.clone() {
                 let paced = launch.paced;
@@ -555,72 +702,56 @@ impl Shell {
                 });
                 (desc, factory)
             } else {
-                let perm = check_microphone_permission();
-                let mic = CpalMicSource::system_default();
-                let desc = format!("{} · 权限：{}", mic.device_name(), perm.label());
-                let factory: AudioSourceFactory =
-                    Box::new(|| Box::new(CpalMicSource::system_default()));
+                let preferred_ref = Arc::clone(&preferred_mic);
+                let init_mic = match app_cfg.listen.mic_device.as_deref() {
+                    Some(name) => CpalMicSource::with_device_name(name),
+                    None => CpalMicSource::system_default(),
+                };
+                let desc = format!("{} · 权限：{}", init_mic.device_name(), mic_permission.label());
+                let factory: AudioSourceFactory = Box::new(move || {
+                    let chosen = preferred_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    match chosen {
+                        Some(name) => Box::new(CpalMicSource::with_device_name(name)),
+                        None => Box::new(CpalMicSource::system_default()),
+                    }
+                });
                 (desc, factory)
             };
 
+        let primary_key = to_hotkey_key(app_cfg.listen.primary_key);
+        let fallback_key = to_hotkey_key(app_cfg.listen.fallback_key);
         let hotkey = if launch.simulated_hotkey || launch.auto_trigger {
-            HotkeyController::simulated_only(TriggerKey::platform_default(), "自动化模拟触发模式")
+            HotkeyController::simulated_only(primary_key, "自动化模拟触发模式")
         } else {
-            HotkeyController::start(
-                TriggerKey::platform_default(),
-                TriggerKey::platform_fallback(),
-            )
+            HotkeyController::start(primary_key, fallback_key)
         };
         let hotkey_status_text = hotkey.status().summary();
 
-        // 加载本地存储（配置、自定义词表、黑名单、审计四文本历史）与内置 23,762 词法律后处理引擎
-        let store_dirs = if let Some(custom) = &launch.data_dir {
-            StoreDirs::new(custom)
-        } else {
-            StoreDirs::platform()?
-        };
-        let _ = store_dirs.ensure_all();
-        let mut app_cfg = ConfigStore::load_or_default(store_dirs.config_path())
-            .map(|c| c.get().clone())
-            .unwrap_or_default();
-        if let Some(mode_override) = launch.inject_mode {
-            app_cfg.injection.mode = mode_override;
-        }
-        let user_entries = UserLexiconStore::open(store_dirs.user_lexicon_path())
-            .map(|s| s.entries().to_vec())
-            .unwrap_or_default();
-        let blacklist = BlacklistStore::open(store_dirs.blacklist_path())
-            .map(|s| s.entries().to_vec())
-            .unwrap_or_default();
-        let audit_store = AuditHistoryStore::open(
-            store_dirs.audit_history_path(),
-            DEFAULT_HISTORY_LIMIT,
-        )
-        .ok();
-        let post_processor = Arc::new(PostProcessor::with_builtin(
-            user_entries,
-            blacklist,
-            app_cfg.lexicon.clone(),
-        ));
         let injector: Arc<dyn TextInjector> = Arc::new(PlatformInjector::new());
-        let perm_summary = injector.check_permission().summary();
+        let accessibility_permission = injector.check_permission();
 
-        let pipeline_cfg = PipelineConfig {
-            low_cpu: launch.low_cpu,
-            ..PipelineConfig::default()
-        };
+        let pipeline_cfg = build_pipeline_config(&app_cfg);
+        let trigger_cfg = build_trigger_config(&app_cfg);
         let services = RuntimeServices {
             post_processor: Some(post_processor),
-            injector: Some(injector),
+            injector: Some(Arc::clone(&injector)),
             injection_config: app_cfg.injection.clone(),
             audit_store,
+            history_enabled: app_cfg.history.enabled,
+            store_dirs: Some(store_dirs.clone()),
+            cache_config: app_cfg.cache.clone(),
+            hook_enabled: app_cfg.advanced.hook_enabled,
+            hook_path: app_cfg.advanced.hook_path.clone(),
         };
         if launch.auto_trigger {
             eprintln!(
                 "[LEXVOX-SMOKE] data_dir=\"{}\" inject_mode={:?} inject_permission=\"{}\"",
                 store_dirs.root.display(),
                 app_cfg.injection.mode,
-                perm_summary
+                accessibility_permission.summary()
             );
         }
         let pipe_notify = notify.clone();
@@ -628,13 +759,13 @@ impl Shell {
             Arc::clone(&model_slot),
             source_factory,
             hotkey,
-            TriggerConfig::default(),
+            trigger_cfg,
             pipeline_cfg,
             services,
             move |snap| pipe_notify(Event::Pipeline(Box::new(snap))),
         )?;
 
-        // 模型目录后台轮询线程（spec §4.5.2）：首轮立即全量校验已有模型以保冷启动速度，后续增量轮询保留 1 秒稳定等待。
+        // 模型目录后台轮询线程（spec §4.5.2）
         let mut scanner = Scanner::new(dirs.clone());
         let scan_notify = notify.clone();
         thread::Builder::new()
@@ -663,24 +794,47 @@ impl Shell {
 
         let snapshot = pipeline.snapshot();
         let settings_open = !launch.no_settings;
+        let tab = launch.initial_tab.unwrap_or(Tab::Listen);
+        let ui_state = SettingsUiState::new(&store_dirs, &app_cfg);
 
         Ok(Self {
             _tray: tray()?,
             launch,
+            store_dirs,
+            config_store,
+            config_recovery_notice,
+            user_lexicon_store,
+            blacklist_store,
+            audit_records,
+            last_audit_generation: 0,
+            last_cache_generation: 0,
+            cache_usage,
+            cache_entries,
+            diag_logger,
+            lexicon_stats,
+            all_sectors,
             dirs,
             model_slot,
+            preferred_mic,
+            injector,
             pipeline,
             events,
             event_tx: tx,
             rescan,
             rows: vec![],
             settings_open,
-            tab: Tab::Listen,
+            tab,
+            ui_state,
             scanning: true,
             model_loading: false,
+            active_model_id: None,
             active_model_label: String::new(),
+            active_model_builtin: None,
             hotkey_status_text,
             audio_status_text,
+            mic_permission,
+            accessibility_permission,
+            input_devices,
             message,
             textures,
             voice_state: VoiceState::Idle,
@@ -697,48 +851,97 @@ impl Shell {
         })
     }
 
-    fn maybe_autoload_model(&mut self, ctx: &egui::Context) {
-        if self.model_loading || self.model_slot.current().is_some() {
-            return;
-        }
-        let chosen: Option<Package> = self
-            .rows
-            .iter()
-            .filter_map(|row| match &row.status {
-                Status::Ready(pkg) => Some(pkg),
-                _ => None,
-            })
-            .find(|pkg| pkg.id == "tinyasr-zh")
-            .or_else(|| {
-                self.rows.iter().find_map(|row| match &row.status {
-                    Status::Ready(pkg) => Some(pkg),
-                    _ => None,
-                })
-            })
-            .cloned();
+    fn is_live_recording(&self) -> bool {
+        matches!(
+            self.snapshot.phase,
+            PipelinePhase::Listening | PipelinePhase::Processing
+        )
+    }
 
-        let Some(pkg) = chosen else {
-            let still_waiting = self.rows.iter().any(|r| r.status == Status::Waiting);
-            // 若首次扫描结束且无等待中模型、启用了 auto-trigger，触发一次以验证无模型错误态
-            if !self.scanning && !still_waiting && self.launch.auto_trigger && !self.auto_triggered
-            {
-                self.auto_triggered = true;
-                self.pipeline.simulator().tap();
-            }
-            return;
-        };
+    fn save_config(&mut self) {
+        if let Err(err) = self.config_store.save() {
+            self.message = format!("保存配置失败：{err}");
+            self.diag_logger
+                .log(LogLevel::Error, "config", &format!("保存配置失败：{err}"));
+        }
+    }
+
+    fn rebuild_and_push_post_processor(&self) {
+        let processor = Arc::new(PostProcessor::with_builtin(
+            self.user_lexicon_store.entries().to_vec(),
+            self.blacklist_store.entries().to_vec(),
+            self.config_store.get().lexicon.clone(),
+        ));
+        self.pipeline.update_post_processor(processor);
+    }
+
+    fn refresh_cache_view(&mut self) {
+        let store =
+            AudioCacheStore::from_config(&self.store_dirs, &self.config_store.get().cache);
+        self.cache_usage = store.usage();
+        self.cache_entries = store.list_entries();
+    }
+
+    fn reload_audit_view(&mut self) {
+        if let Ok(store) = AuditHistoryStore::open(
+            self.store_dirs.audit_history_path(),
+            self.config_store.get().history.max_entries,
+        ) {
+            self.audit_records = store.records().to_vec();
+        }
+    }
+
+    fn spawn_file_picker(&self, ctx: &egui::Context, target: PickTarget, kind: FilePickKind) {
+        let tx = self.event_tx.clone();
+        let ctx_bg = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("lexvox-file-picker".into())
+            .spawn(move || {
+                let result = platform::pick_path_blocking(kind);
+                let _ = tx.send(Event::PathPicked { target, result });
+                ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
+            });
+    }
+
+    /// 经 V0 `ModelSlot::switch` 发起校验→加载→1 秒静音冒烟→原子切换→释放旧模型（失败回滚，录音中禁止）。
+    fn request_model_switch(
+        &mut self,
+        ctx: &egui::Context,
+        pkg: Package,
+        builtin: bool,
+    ) -> Result<(), String> {
+        if self.is_live_recording() {
+            let err = "录音或识别进行中禁止切换模型，请先停录后再切换。".to_owned();
+            self.message = err.clone();
+            return Err(err);
+        }
+        if self.model_loading {
+            return Err("已有模型正在加载中，请稍候。".into());
+        }
 
         self.model_loading = true;
-        let threads = self.launch.threads;
+        self.message.clear();
+        let threads = effective_threads(self.config_store.get().engine.threads);
+        let auto_paragraph = self.config_store.get().models.auto_paragraph;
+        let id = pkg.id.clone();
         let label = format!("{} ({})", pkg.display_name, pkg.default_lang);
         let load_started = Instant::now();
         let tx = self.event_tx.clone();
         let ctx_bg = ctx.clone();
 
+        self.diag_logger.log(
+            LogLevel::Info,
+            "models",
+            &format!("发起模型切换 id={id} builtin={builtin} threads={threads} para={auto_paragraph}"),
+        );
+
         match self.model_slot.switch(
             &pkg,
             move |p| {
-                let files = ModelFiles::from_paths(&p.files).ok()?;
+                let mut files = ModelFiles::from_paths(&p.files).ok()?;
+                if !auto_paragraph {
+                    files.para = None;
+                }
                 let loaded = TinyAsrEngine::new()
                     .load(
                         &files,
@@ -765,26 +968,103 @@ impl Shell {
                     .spawn(move || {
                         let ev = match handle.join() {
                             Ok(Ok(())) => Event::ModelLoaded {
+                                id,
                                 label,
+                                builtin,
                                 load_ms: load_started.elapsed().as_millis() as u64,
                             },
                             Ok(Err(reason)) => {
                                 let (code, msg) = reason.description();
-                                Event::ModelLoadFailed(format!("{code}: {msg}"))
+                                Event::ModelLoadFailed(format!(
+                                    "切换失败并已回滚保留原模型（{code}）：{msg}"
+                                ))
                             }
-                            Err(_) => Event::ModelLoadFailed("模型加载线程异常退出".into()),
+                            Err(_) => {
+                                Event::ModelLoadFailed("模型加载线程异常退出，已保留原模型。".into())
+                            }
                         };
                         let _ = tx.send(ev);
                         ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
                     })
                     .ok();
+                Ok(())
             }
             Err(reason) => {
                 self.model_loading = false;
                 let (code, msg) = reason.description();
-                self.message = format!("无法启动模型加载：{code} {msg}");
+                let err = format!("无法启动模型加载（{code}）：{msg}");
+                self.message = err.clone();
+                Err(err)
             }
         }
+    }
+
+    fn reload_active_model_if_idle(&mut self, ctx: &egui::Context) {
+        if self.is_live_recording() || self.model_loading {
+            return;
+        }
+        let Some(active_id) = self.active_model_id.clone() else {
+            return;
+        };
+        let want_builtin = self.active_model_builtin;
+        let found = self.rows.iter().find_map(|r| match &r.status {
+            Status::Ready(pkg)
+                if pkg.id == active_id && want_builtin.is_none_or(|b| b == r.builtin) =>
+            {
+                Some((pkg.clone(), r.builtin))
+            }
+            _ => None,
+        });
+        if let Some((pkg, builtin)) = found {
+            let _ = self.request_model_switch(ctx, pkg, builtin);
+        }
+    }
+
+    fn maybe_autoload_model(&mut self, ctx: &egui::Context) {
+        if self.model_loading || self.model_slot.current().is_some() {
+            return;
+        }
+        let wanted_id = self.config_store.get().models.active_model_id.clone();
+        let wanted_builtin = self.config_store.get().models.active_model_builtin;
+
+        let chosen: Option<(Package, bool)> = wanted_id
+            .as_deref()
+            .and_then(|id| {
+                self.rows.iter().find_map(|row| match &row.status {
+                    Status::Ready(pkg)
+                        if pkg.id == id && wanted_builtin.is_none_or(|b| b == row.builtin) =>
+                    {
+                        Some((pkg.clone(), row.builtin))
+                    }
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                self.rows.iter().find_map(|row| match &row.status {
+                    Status::Ready(pkg) if pkg.id == "tinyasr-zh" => {
+                        Some((pkg.clone(), row.builtin))
+                    }
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                self.rows.iter().find_map(|row| match &row.status {
+                    Status::Ready(pkg) => Some((pkg.clone(), row.builtin)),
+                    _ => None,
+                })
+            });
+
+        let Some((pkg, builtin)) = chosen else {
+            let still_waiting = self.rows.iter().any(|r| r.status == Status::Waiting);
+            if !self.scanning && !still_waiting && self.launch.auto_trigger && !self.auto_triggered
+            {
+                self.auto_triggered = true;
+                self.pipeline.simulator().tap();
+            }
+            return;
+        };
+
+        let _ = self.request_model_switch(ctx, pkg, builtin);
     }
 
     fn cycle_voice_state(&mut self) {
@@ -813,6 +1093,543 @@ impl Shell {
         }
     }
 
+    fn handle_setting_actions(&mut self, ctx: &egui::Context, actions: Vec<SettingAction>) {
+        for action in actions {
+            match action {
+                SettingAction::SetLaunchAtLogin(enabled) => match platform::set_launch_at_login(enabled)
+                {
+                    Ok(()) => {
+                        let actual = platform::is_launch_at_login_enabled();
+                        self.config_store.get_mut().general.launch_at_login = actual;
+                        self.save_config();
+                        self.ui_state.general_feedback = Some((
+                            true,
+                            if actual {
+                                "已注册开机启动登录项并回读确认。".into()
+                            } else {
+                                "已注销开机启动登录项并回读确认。".into()
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        let actual = platform::is_launch_at_login_enabled();
+                        self.config_store.get_mut().general.launch_at_login = actual;
+                        self.ui_state.general_feedback = Some((false, err));
+                    }
+                },
+                SettingAction::RefreshPermissions => {
+                    self.mic_permission = check_microphone_permission();
+                    self.accessibility_permission = self.injector.check_permission();
+                    if self.launch.audio_file.is_none() {
+                        let mic_name = self
+                            .config_store
+                            .get()
+                            .listen
+                            .mic_device
+                            .clone()
+                            .unwrap_or_else(|| CpalMicSource::system_default().device_name());
+                        self.audio_status_text =
+                            format!("{mic_name} · 权限：{}", self.mic_permission.label());
+                    }
+                }
+                SettingAction::OpenSystemSettings(pane) => {
+                    if let Err(err) = platform::open_system_settings(pane) {
+                        self.ui_state.general_feedback = Some((false, err));
+                    }
+                }
+                SettingAction::StartKeyboardProbe => {
+                    let target = to_hotkey_key(self.config_store.get().listen.primary_key);
+                    let fallback = to_hotkey_key(self.config_store.get().listen.fallback_key);
+                    self.pipeline.start_keyboard_probe(target, fallback, 5000);
+                }
+                SettingAction::CancelKeyboardProbe => {
+                    self.pipeline.cancel_keyboard_probe();
+                }
+                SettingAction::SwitchToFallbackKey => {
+                    let fb = self.config_store.get().listen.fallback_key;
+                    let old_primary = self.config_store.get().listen.primary_key;
+                    self.config_store.get_mut().listen.primary_key = fb;
+                    if old_primary != fb {
+                        self.config_store.get_mut().listen.fallback_key = old_primary;
+                    }
+                    self.config_store.get_mut().listen.keyboard_tested = true;
+                    self.save_config();
+                    self.pipeline.cancel_keyboard_probe();
+                    self.pipeline.update_trigger_keys(
+                        to_hotkey_key(self.config_store.get().listen.primary_key),
+                        to_hotkey_key(self.config_store.get().listen.fallback_key),
+                    );
+                }
+                SettingAction::SaveTriggerKeys => {
+                    self.save_config();
+                    self.pipeline.update_trigger_keys(
+                        to_hotkey_key(self.config_store.get().listen.primary_key),
+                        to_hotkey_key(self.config_store.get().listen.fallback_key),
+                    );
+                }
+                SettingAction::SaveTriggerConfig => {
+                    self.save_config();
+                    let tcfg = build_trigger_config(self.config_store.get());
+                    self.pipeline.update_trigger_config(tcfg);
+                }
+                SettingAction::RefreshInputDevices => {
+                    self.input_devices = list_input_devices();
+                }
+                SettingAction::SaveMicDevice => {
+                    self.save_config();
+                    let chosen = self.config_store.get().listen.mic_device.clone();
+                    *self
+                        .preferred_mic
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = chosen.clone();
+                    if self.launch.audio_file.is_none() {
+                        let name = chosen
+                            .unwrap_or_else(|| CpalMicSource::system_default().device_name());
+                        self.audio_status_text =
+                            format!("{name} · 权限：{}", self.mic_permission.label());
+                    }
+                }
+                SettingAction::SaveChimeAndFloating => {
+                    self.save_config();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                SettingAction::SimulateTriggerTap => {
+                    self.demo_state = None;
+                    self.pipeline.simulator().tap();
+                }
+                SettingAction::ClearPendingQueue => {
+                    self.pipeline.clear_pending_queue();
+                }
+                SettingAction::OpenModelFolder => {
+                    self.message = self
+                        .dirs
+                        .ensure_user()
+                        .and_then(|_| platform::open_folder(&self.dirs.user))
+                        .err()
+                        .map(|e| format!("打开模型文件夹失败，请手动访问路径。{e}"))
+                        .unwrap_or_default();
+                }
+                SettingAction::RescanModels => match self.rescan.try_send(()) {
+                    Ok(()) => self.scanning = true,
+                    Err(_) => self.message = "无法启动扫描，请重启应用。".into(),
+                },
+                SettingAction::ActivateModel { pkg, builtin } => {
+                    let _ = self.request_model_switch(ctx, pkg, builtin);
+                }
+                SettingAction::SaveDefaultLang => {
+                    self.save_config();
+                    let pcfg = build_pipeline_config(self.config_store.get());
+                    self.pipeline.update_pipeline_config(pcfg);
+                    // 若已发现支持目标语种的 Ready 模型且与当前模型不同，自动切换至对应语种模型
+                    let target_lang = self.config_store.get().models.default_lang.clone();
+                    let current_supports = self
+                        .model_slot
+                        .current()
+                        .is_some_and(|a| a.model.languages().iter().any(|l| l == &target_lang));
+                    if !current_supports && !self.is_live_recording() {
+                        let matching = self.rows.iter().find_map(|r| match &r.status {
+                            Status::Ready(pkg)
+                                if pkg.languages.iter().any(|l| l == &target_lang)
+                                    || pkg.default_lang == target_lang =>
+                            {
+                                Some((pkg.clone(), r.builtin))
+                            }
+                            _ => None,
+                        });
+                        if let Some((pkg, builtin)) = matching {
+                            let _ = self.request_model_switch(ctx, pkg, builtin);
+                        } else {
+                            self.message = format!(
+                                "已保存默认语种「{target_lang}」，但当前本机尚未放入支持该语种的 TinyASR 模型包；请点击「打开模型文件夹」放入对应模型包。"
+                            );
+                        }
+                    }
+                }
+                SettingAction::SaveAutoParagraph => {
+                    self.save_config();
+                    self.reload_active_model_if_idle(ctx);
+                }
+                SettingAction::SaveBiasStrength | SettingAction::SaveLexiconConfig => {
+                    self.save_config();
+                    self.rebuild_and_push_post_processor();
+                }
+                SettingAction::UpsertUserTerm { id, entry } => {
+                    let res = match id {
+                        Some(existing_id) => self.user_lexicon_store.update(&existing_id, entry),
+                        None => self.user_lexicon_store.upsert(entry),
+                    };
+                    match res {
+                        Ok(saved) => {
+                            self.rebuild_and_push_post_processor();
+                            self.ui_state.lexicon_feedback = Some((
+                                true,
+                                format!("已保存词条「{}」，下一句识别立即生效。", saved.term),
+                            ));
+                        }
+                        Err(err) => {
+                            self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::ToggleUserTerm { id, enabled } => {
+                    if let Err(err) = self.user_lexicon_store.set_enabled(&id, enabled) {
+                        self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                    } else {
+                        self.rebuild_and_push_post_processor();
+                    }
+                }
+                SettingAction::SetUserTermWeight { id, weight } => {
+                    if let Err(err) = self.user_lexicon_store.set_weight(&id, weight) {
+                        self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                    } else {
+                        self.rebuild_and_push_post_processor();
+                    }
+                }
+                SettingAction::RemoveUserTerm(id) => {
+                    if let Err(err) = self.user_lexicon_store.remove(&id) {
+                        self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                    } else {
+                        self.rebuild_and_push_post_processor();
+                        self.ui_state.lexicon_feedback =
+                            Some((true, "已删除词条，下一句识别生效。".into()));
+                    }
+                }
+                SettingAction::AddBlacklist {
+                    source,
+                    target,
+                    reason,
+                } => match self.blacklist_store.add(source, target, reason) {
+                    Ok(()) => {
+                        self.rebuild_and_push_post_processor();
+                        self.ui_state.lexicon_feedback =
+                            Some((true, "已加入纠错黑名单，下一句立即生效。".into()));
+                    }
+                    Err(err) => {
+                        self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                    }
+                },
+                SettingAction::RemoveBlacklist { source, target } => {
+                    match self.blacklist_store.remove(&source, target.as_deref()) {
+                        Ok(_) => {
+                            self.rebuild_and_push_post_processor();
+                        }
+                        Err(err) => {
+                            self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::PickLexiconImportPath => {
+                    self.spawn_file_picker(
+                        ctx,
+                        PickTarget::LexiconPath,
+                        FilePickKind::OpenFile {
+                            title: "选择要导入的词表文件（JSON 或 TXT）".into(),
+                        },
+                    );
+                }
+                SettingAction::PickLexiconExportPath => {
+                    let default_name = if self.ui_state.import_format_json {
+                        "lexvox-lexicon.json"
+                    } else {
+                        "lexvox-lexicon.txt"
+                    };
+                    self.spawn_file_picker(
+                        ctx,
+                        PickTarget::LexiconPath,
+                        FilePickKind::SaveFile {
+                            title: "选择词表导出保存路径".into(),
+                            default_name: default_name.into(),
+                        },
+                    );
+                }
+                SettingAction::ImportLexicon {
+                    path,
+                    is_json,
+                    mode,
+                } => match fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let res = if is_json {
+                            self.user_lexicon_store.import_json(&content, mode)
+                        } else {
+                            self.user_lexicon_store.import_txt(&content, mode)
+                        };
+                        match res {
+                            Ok(rep) => {
+                                self.rebuild_and_push_post_processor();
+                                self.ui_state.lexicon_feedback = Some((
+                                    true,
+                                    format!(
+                                        "导入完成：新增 {} 条、更新 {} 条（下一句识别生效）。",
+                                        rep.added, rep.updated
+                                    ),
+                                ));
+                            }
+                            Err(err) => {
+                                self.ui_state.lexicon_feedback =
+                                    Some((false, format!("导入失败：{err}")));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.ui_state.lexicon_feedback = Some((
+                            false,
+                            format!("无法读取导入文件 {}：{err}", path.display()),
+                        ));
+                    }
+                },
+                SettingAction::ExportLexicon { path, is_json } => {
+                    let content_res = if is_json {
+                        self.user_lexicon_store.export_json()
+                    } else {
+                        Ok(self.user_lexicon_store.export_txt())
+                    };
+                    match content_res {
+                        Ok(content) => {
+                            if let Some(parent) = path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            match fs::write(&path, content) {
+                                Ok(()) => {
+                                    self.ui_state.lexicon_feedback = Some((
+                                        true,
+                                        format!("已导出至 {}", path.display()),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.ui_state.lexicon_feedback = Some((
+                                        false,
+                                        format!("导出文件写入失败：{err}"),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.ui_state.lexicon_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::SaveInjectionConfig => {
+                    self.save_config();
+                    self.pipeline
+                        .update_injection_config(self.config_store.get().injection.clone());
+                }
+                SettingAction::SaveDurationConfig => {
+                    self.save_config();
+                    let pcfg = build_pipeline_config(self.config_store.get());
+                    self.pipeline.update_pipeline_config(pcfg);
+                }
+                SettingAction::SaveCacheConfig => {
+                    self.save_config();
+                    let ccfg = self.config_store.get().cache.clone();
+                    self.pipeline.update_cache_config(ccfg.clone());
+                    let store = AudioCacheStore::from_config(&self.store_dirs, &ccfg);
+                    let _ = store.enforce_retention(&ccfg, SystemTime::now());
+                    self.refresh_cache_view();
+                }
+                SettingAction::ApplyCacheDir(path) => match validate_writable_dir(&path) {
+                    Ok(()) => {
+                        self.config_store.get_mut().cache.custom_dir = Some(path.clone());
+                        self.save_config();
+                        let ccfg = self.config_store.get().cache.clone();
+                        self.pipeline.update_cache_config(ccfg);
+                        self.refresh_cache_view();
+                        self.ui_state.cache_feedback = Some((
+                            true,
+                            format!(
+                                "已应用新缓存目录并通过可写校验：{}（旧目录文件未自动迁移）。",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.ui_state.cache_feedback =
+                            Some((false, format!("缓存目录不可写或无效：{err}")));
+                    }
+                },
+                SettingAction::PickCacheDir => {
+                    self.spawn_file_picker(
+                        ctx,
+                        PickTarget::CacheDir,
+                        FilePickKind::Directory {
+                            title: "选择录音缓存存放目录".into(),
+                        },
+                    );
+                }
+                SettingAction::OpenCacheDir => {
+                    let dir = resolve_cache_dir(&self.store_dirs, &self.config_store.get().cache);
+                    if let Err(err) = validate_writable_dir(&dir)
+                        .map_err(|e| io::Error::other(e.to_string()))
+                        .and_then(|_| platform::open_folder(&dir))
+                    {
+                        self.ui_state.cache_feedback =
+                            Some((false, format!("打开缓存目录失败：{err}")));
+                    }
+                }
+                SettingAction::RunCacheCleanup => {
+                    let ccfg = self.config_store.get().cache.clone();
+                    let store = AudioCacheStore::from_config(&self.store_dirs, &ccfg);
+                    match store.enforce_retention(&ccfg, SystemTime::now()) {
+                        Ok(rep) => {
+                            self.refresh_cache_view();
+                            self.ui_state.cache_feedback = Some((
+                                true,
+                                format!(
+                                    "规则清理完成：共清理 {} 个文件（释放 {}）。",
+                                    rep.total_removed(),
+                                    format_bytes(rep.freed_bytes)
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.ui_state.cache_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::DeleteCacheEntry(file_name) => {
+                    let store = AudioCacheStore::from_config(
+                        &self.store_dirs,
+                        &self.config_store.get().cache,
+                    );
+                    match store.delete_entry(&file_name) {
+                        Ok(_) => {
+                            self.refresh_cache_view();
+                        }
+                        Err(err) => {
+                            self.ui_state.cache_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::ClearAllCache => {
+                    let store = AudioCacheStore::from_config(
+                        &self.store_dirs,
+                        &self.config_store.get().cache,
+                    );
+                    match store.clear_all() {
+                        Ok(rep) => {
+                            self.refresh_cache_view();
+                            self.ui_state.cache_feedback = Some((
+                                true,
+                                format!(
+                                    "已清空全部 {} 条缓存录音（释放 {}），文字历史保持不变。",
+                                    rep.total_removed(),
+                                    format_bytes(rep.freed_bytes)
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.ui_state.cache_feedback = Some((false, err.to_string()));
+                        }
+                    }
+                }
+                SettingAction::SaveHistoryConfig => {
+                    self.save_config();
+                    let hcfg = &self.config_store.get().history;
+                    self.pipeline
+                        .update_history_config(hcfg.enabled, hcfg.max_entries);
+                    self.reload_audit_view();
+                }
+                SettingAction::ReloadAuditHistory => {
+                    self.reload_audit_view();
+                }
+                SettingAction::DeleteAuditRecord(id) => {
+                    self.pipeline.delete_audit_record(id);
+                    self.audit_records.retain(|r| r.id != id);
+                }
+                SettingAction::ClearAllHistory => {
+                    self.pipeline.clear_audit_history();
+                    self.audit_records.clear();
+                    self.ui_state.expanded_audit_id = None;
+                }
+                SettingAction::SaveEngineLowCpu => {
+                    self.save_config();
+                    let pcfg = build_pipeline_config(self.config_store.get());
+                    self.pipeline.update_pipeline_config(pcfg);
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "engine",
+                        &format!(
+                            "切换低功耗模式 low_cpu={}",
+                            self.config_store.get().engine.low_cpu
+                        ),
+                    );
+                }
+                SettingAction::SaveEngineThreads => {
+                    self.save_config();
+                    self.reload_active_model_if_idle(ctx);
+                }
+                SettingAction::SaveLogLevel => {
+                    self.save_config();
+                    let level = self.config_store.get().advanced.log_level;
+                    self.diag_logger.set_level(level);
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "diag",
+                        &format!("诊断日志级别切换为 {}", level.label()),
+                    );
+                }
+                SettingAction::PickDiagExportPath => {
+                    self.spawn_file_picker(
+                        ctx,
+                        PickTarget::DiagExport,
+                        FilePickKind::SaveFile {
+                            title: "选择脱敏诊断日志保存路径".into(),
+                            default_name: "lexvox-diagnostic-export.txt".into(),
+                        },
+                    );
+                }
+                SettingAction::ExportDiagnosticLog(dest) => {
+                    let header = format!(
+                        "App: LexVox v{}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
+                        env!("CARGO_PKG_VERSION"),
+                        tinyasr_api_version(),
+                        TINYASR_LOCKED_REV,
+                        self.active_model_label,
+                        self.active_model_id.as_deref().unwrap_or("none"),
+                        &LEXICON_SOURCE_COMMIT[..8],
+                        self.lexicon_stats.raw_term_count,
+                        self.lexicon_stats.sector_count,
+                        self.config_store.get().engine.low_cpu,
+                        effective_threads(self.config_store.get().engine.threads),
+                        self.config_store.get().advanced.log_level.label(),
+                        self.store_dirs.root.display(),
+                    );
+                    match self.diag_logger.export_redacted(&dest, &header) {
+                        Ok(lines) => {
+                            self.ui_state.diag_feedback = Some((
+                                true,
+                                format!(
+                                    "已导出脱敏诊断日志至 {}（含 {lines} 条运行日志，无录音/转写内容）。",
+                                    dest.display()
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.ui_state.diag_feedback =
+                                Some((false, format!("导出诊断日志失败：{err}")));
+                        }
+                    }
+                }
+                SettingAction::SaveHookConfig => {
+                    self.save_config();
+                    let adv = &self.config_store.get().advanced;
+                    self.pipeline
+                        .update_transcription_hook(adv.hook_enabled, adv.hook_path.clone());
+                }
+                SettingAction::PickHookPath => {
+                    self.spawn_file_picker(
+                        ctx,
+                        PickTarget::HookScript,
+                        FilePickKind::OpenFile {
+                            title: "选择本地转写处理脚本（transcription hook）".into(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn show_settings(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.settings_open = false;
@@ -821,27 +1638,47 @@ impl Shell {
         let prev_state = self.voice_state;
         let prev_anim = self.anim;
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        let live_active = matches!(
-            self.snapshot.phase,
-            PipelinePhase::Listening | PipelinePhase::Processing
-        );
+        let live_active = self.is_live_recording();
+        let active_id = self.active_model_id.as_deref();
+        let probe_verdict = self.snapshot.probe_verdict.as_ref();
+
         let actions = settings::show(
             ctx,
             &mut SettingsModel {
                 tab: &mut self.tab,
+                config: self.config_store.get_mut(),
+                ui_state: &mut self.ui_state,
+                store_dirs: &self.store_dirs,
                 dirs: &self.dirs,
                 rows: &self.rows,
                 scanning: self.scanning,
+                model_loading: self.model_loading,
                 message: &self.message,
+                config_recovery_notice: &self.config_recovery_notice,
                 textures: &self.textures,
                 voice_state: &mut self.voice_state,
                 anim: &mut self.anim,
                 elapsed_secs,
+                active_model_id: active_id,
                 active_model_label: &self.active_model_label,
+                active_model_builtin: self.active_model_builtin,
                 hotkey_status_text: &self.hotkey_status_text,
                 audio_status_text: &self.audio_status_text,
+                mic_permission: self.mic_permission,
+                accessibility_permission: &self.accessibility_permission,
+                input_devices: &self.input_devices,
                 pending_queue_len: self.snapshot.pending_queue_len,
                 live_pipeline_active: live_active,
+                probe_active: self.snapshot.probe_active,
+                probe_remaining_ms: self.snapshot.probe_remaining_ms,
+                probe_verdict,
+                lexicon_stats: &self.lexicon_stats,
+                all_sectors: &self.all_sectors,
+                user_entries: self.user_lexicon_store.entries(),
+                blacklist: self.blacklist_store.entries(),
+                cache_usage: self.cache_usage,
+                cache_entries: &self.cache_entries,
+                audit_records: &self.audit_records,
             },
         );
         if self.voice_state != prev_state {
@@ -855,27 +1692,8 @@ impl Shell {
         if self.anim != prev_anim {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if actions.open_folder {
-            self.message = self
-                .dirs
-                .ensure_user()
-                .and_then(|_| open_folder(&self.dirs.user))
-                .err()
-                .map(|e| format!("打开失败，请复制上方路径手动打开。{e}"))
-                .unwrap_or_default();
-        }
-        if actions.rescan {
-            match self.rescan.try_send(()) {
-                Ok(()) => self.scanning = true,
-                Err(_) => self.message = "无法启动扫描，请重启应用。".into(),
-            }
-        }
-        if actions.simulate_trigger_tap {
-            self.demo_state = None;
-            self.pipeline.simulator().tap();
-        }
-        if actions.clear_pending_queue {
-            self.pipeline.clear_pending_queue();
+        if !actions.is_empty() {
+            self.handle_setting_actions(ctx, actions);
         }
     }
 }
@@ -885,12 +1703,20 @@ impl eframe::App for Shell {
         [0.0; 4]
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // spec §9.2：退出时清理录音缓存
+        let ccfg = self.config_store.get().cache.clone();
+        let store = AudioCacheStore::from_config(&self.store_dirs, &ccfg);
+        let _ = store.clear_on_exit_if_enabled(&ccfg);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let settings_id = egui::ViewportId::from_hash_of("settings");
         let mut open = false;
         let mut should_autoload = false;
 
-        for event in self.events.try_iter() {
+        let pending_events: Vec<Event> = self.events.try_iter().collect();
+        for event in pending_events {
             match event {
                 Event::Menu(event) if event.id == "quit" => {
                     ctx.send_viewport_cmd(ViewportCommand::Close)
@@ -902,14 +1728,30 @@ impl eframe::App for Shell {
                     self.scanning = false;
                     should_autoload = true;
                 }
-                Event::ModelLoaded { label, load_ms } => {
+                Event::ModelLoaded {
+                    id,
+                    label,
+                    builtin,
+                    load_ms,
+                } => {
                     trim_process_heap();
                     self.model_loading = false;
+                    self.active_model_id = Some(id.clone());
                     self.active_model_label = label.clone();
+                    self.active_model_builtin = Some(builtin);
+                    self.config_store.get_mut().models.active_model_id = Some(id);
+                    self.config_store.get_mut().models.active_model_builtin = Some(builtin);
+                    self.save_config();
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "models",
+                        &format!("模型加载成功 {label} ({load_ms} ms)"),
+                    );
                     if self.launch.auto_trigger && !self.auto_triggered {
                         eprintln!(
                             "[LEXVOX-SMOKE] model_loaded=\"{label}\" load_ms={load_ms} threads={} low_cpu={}",
-                            self.launch.threads, self.launch.low_cpu
+                            effective_threads(self.config_store.get().engine.threads),
+                            self.config_store.get().engine.low_cpu
                         );
                         self.auto_triggered = true;
                         self.pipeline.simulator().tap();
@@ -917,10 +1759,85 @@ impl eframe::App for Shell {
                 }
                 Event::ModelLoadFailed(msg) => {
                     self.model_loading = false;
-                    self.message = msg;
+                    self.message = msg.clone();
+                    self.diag_logger.log(LogLevel::Warn, "models", &msg);
                 }
+                Event::PathPicked { target, result } => match result {
+                    Ok(Some(path)) => match target {
+                        PickTarget::LexiconPath => {
+                            self.ui_state.import_export_path = path.display().to_string();
+                        }
+                        PickTarget::CacheDir => {
+                            self.ui_state.cache_dir_input = path.display().to_string();
+                            self.handle_setting_actions(
+                                ctx,
+                                vec![SettingAction::ApplyCacheDir(path)],
+                            );
+                        }
+                        PickTarget::DiagExport => {
+                            self.ui_state.diag_export_path = path.display().to_string();
+                        }
+                        PickTarget::HookScript => {
+                            self.ui_state.hook_path_input = path.display().to_string();
+                            self.config_store.get_mut().advanced.hook_path =
+                                path.display().to_string();
+                            self.handle_setting_actions(ctx, vec![SettingAction::SaveHookConfig]);
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => match target {
+                        PickTarget::LexiconPath => {
+                            self.ui_state.lexicon_feedback = Some((false, err));
+                        }
+                        PickTarget::CacheDir => {
+                            self.ui_state.cache_feedback = Some((false, err));
+                        }
+                        PickTarget::DiagExport | PickTarget::HookScript => {
+                            self.ui_state.diag_feedback = Some((false, err));
+                        }
+                    },
+                },
                 Event::Pipeline(snap) => {
                     let snap = *snap;
+                    let prev_phase = self.snapshot.phase;
+
+                    // 提示音（非自动冒烟模式下）
+                    if self.config_store.get().listen.chime_enabled && !self.launch.auto_trigger {
+                        if prev_phase != PipelinePhase::Listening
+                            && snap.phase == PipelinePhase::Listening
+                        {
+                            platform::play_chime(true);
+                        } else if prev_phase == PipelinePhase::Listening
+                            && matches!(snap.phase, PipelinePhase::Done | PipelinePhase::Idle)
+                        {
+                            platform::play_chime(false);
+                        }
+                    }
+
+                    if !snap.hotkey_status.is_empty() {
+                        self.hotkey_status_text = snap.hotkey_status.clone();
+                    }
+
+                    // 若键盘检测通过，同步持久化标记
+                    if let Some(ProbeVerdict::Passed { key }) = &snap.probe_verdict {
+                        let setting_key = from_hotkey_key(*key);
+                        if !self.config_store.get().listen.keyboard_tested
+                            || self.config_store.get().listen.primary_key != setting_key
+                        {
+                            self.config_store.get_mut().listen.keyboard_tested = true;
+                            self.save_config();
+                        }
+                    }
+
+                    if snap.cache_generation != self.last_cache_generation {
+                        self.last_cache_generation = snap.cache_generation;
+                        self.refresh_cache_view();
+                    }
+                    if snap.audit_generation != self.last_audit_generation {
+                        self.last_audit_generation = snap.audit_generation;
+                        self.reload_audit_view();
+                    }
+
                     if self.launch.auto_trigger {
                         if !self.logged_first_partial
                             && snap.display_mode == PreviewDisplayMode::StreamingPreview
@@ -1008,6 +1925,7 @@ impl eframe::App for Shell {
                 elapsed_secs,
                 snapshot: &self.snapshot,
                 live_audio_level,
+                display_mode: self.config_store.get().listen.floating_display_mode,
             },
         );
         if floating_out.desired_size != self.current_floating_size {
@@ -1079,14 +1997,44 @@ fn trim_process_heap() {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_system_fonts_resolve_distinct_weights_when_available() {
         let fonts = load_system_fonts().expect("macOS 系统字体加载失败");
         assert!(!fonts.regular.bytes.is_empty());
         assert!(fonts.mono.is_some());
+    }
+
+    #[test]
+    fn app_config_maps_accurately_to_trigger_and_pipeline_configs() {
+        let mut cfg = AppConfig::default();
+        cfg.listen.activation_mode = ActivationModeSetting::HoldOrToggle;
+        cfg.listen.hold_threshold_ms = 420;
+        cfg.models.default_lang = "zh-Hant".into();
+        cfg.engine.low_cpu = false;
+        cfg.duration.soft_limit_secs = 90;
+        cfg.duration.auto_continue = false;
+        cfg.duration.auto_stop_on_silence = true;
+        cfg.duration.auto_stop_silence_secs = 12;
+
+        let tcfg = build_trigger_config(&cfg);
+        assert_eq!(
+            tcfg.mode,
+            ActivationMode::HoldOrToggle {
+                hold_threshold_ms: 420
+            }
+        );
+
+        let pcfg = build_pipeline_config(&cfg);
+        assert_eq!(pcfg.lang, "zh-Hant");
+        assert!(!pcfg.low_cpu);
+        assert_eq!(pcfg.soft_limit_ms, 90_000);
+        assert!(!pcfg.auto_continue_on_soft_limit);
+        assert!(pcfg.vad.auto_stop_on_silence);
+        assert_eq!(pcfg.vad.auto_stop_silence_ms, 12_000);
     }
 }

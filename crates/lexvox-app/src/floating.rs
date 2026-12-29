@@ -10,8 +10,10 @@ use crate::{
 };
 use eframe::egui::{self, CornerRadius, Margin, Sense, Stroke, Vec2, ViewportCommand};
 use lexvox_core::{PipelineSnapshot, PreviewDisplayMode};
+use lexvox_store::FloatingDisplayMode;
 
 pub const FLOATING_SIZE: [f32; 2] = [264.0, 44.0];
+pub const FLOATING_COMPACT_LISTENING_SIZE: [f32; 2] = [348.0, 44.0];
 pub const FLOATING_EXPANDED_SIZE: [f32; 2] = [468.0, 164.0];
 pub const FLOATING_ERROR_SIZE: [f32; 2] = [468.0, 214.0];
 
@@ -21,6 +23,7 @@ pub struct FloatingModel<'a> {
     pub elapsed_secs: f64,
     pub snapshot: &'a PipelineSnapshot,
     pub live_audio_level: Option<f32>,
+    pub display_mode: FloatingDisplayMode,
 }
 
 pub struct FloatingOutput {
@@ -35,16 +38,21 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
         ctx.request_repaint_after(model.anim.frame_interval());
     }
 
-    let show_detail = model.state != VoiceState::Idle
+    let has_detail = model.state != VoiceState::Idle
         || !model.snapshot.preview_text.is_empty()
         || !model.snapshot.all_committed_text.is_empty()
         || !model.snapshot.last_injected_text.is_empty()
         || model.snapshot.error_message.is_some();
 
+    let show_detail = model.state == VoiceState::Error
+        || (model.display_mode == FloatingDisplayMode::WaveAndText && has_detail);
+
     let desired_size = if model.state == VoiceState::Error {
         FLOATING_ERROR_SIZE
     } else if show_detail {
         FLOATING_EXPANDED_SIZE
+    } else if model.state == VoiceState::Listening {
+        FLOATING_COMPACT_LISTENING_SIZE
     } else {
         FLOATING_SIZE
     };
