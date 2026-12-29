@@ -2,8 +2,8 @@
 
 > 跨对话事实源：任何新对话/新会话动手前先读本文件，再读 `docs/spec.md`（定稿 v1.0）。两文件口径一致，如有冲突以 spec 定稿为准并立即修正本文件。
 
-- 最后更新：2026-12-29
-- 当前阶段：**M0 骨架切片 + V1 真实 TinyASR 引擎接入与中文流式基准完成**。L1 夹具与美术/macOS 打包已就绪；`lexvox-asr` 已按锁定 rev 接入真实 TinyASR（API v10，Rust 直连），并在本机下载校验 `zh` 模型全套完成流式/停顿重解码/`finish` 基准实测（推荐 `low_cpu=true` 流式 RTF 0.1189–0.2040、稳态 RSS 115.7–165.0 MB、实时 L1 首字 P50 370.4 ms）。麦克风录音、热键监听、文本上屏、设置页占位接真及 Windows 真机数据待后续切片推进。详见 [V0 验证报告](docs/v0-verification.md) 与 [V1 引擎基准报告](docs/v1-benchmark.md)。
+- 最后更新：2026-12-30
+- 当前阶段：**M0 骨架 + V1 TinyASR 接入 + V2 录音/热键/流式预览管线完成**。`lexvox-audio`（`cpal` 麦克风采集 + WAV/合成音频源统一 trait + 10s 环形缓冲）、`lexvox-hotkey`（macOS `CGEventTap` Fn/Option+Space + Windows `WH_KEYBOARD_LL` Right Ctrl 骨架 + Hold-or-Toggle 300ms 状态机 + 键盘探测与模拟触发）、`lexvox-core`（能量 VAD + 预卷/尾音保护 + EOU/1.6s 静音双通道端点 + 120s 软上限无缝续段 + V3 预留待上屏队列）均已落地并接入 `lexvox-app` 五态悬浮窗实时预览（显式区分「预览中」与「已定稿待上屏」）。41 项测试全绿，release app 经文件音频源 + 模拟触发全链跑通（L1 首字 656.0 ms，定稿后稳态 RSS 中位 171.95 MB / `phys_footprint` 116.90 MB）。真实物理 Fn/麦克风人声、目标应用上屏与法律纠错（V3）、设置页全页接真（V4）及内置模型打包/Windows 真机验收（V5）待后续切片推进。详见 [V0 验证报告](docs/v0-verification.md)、[V1 引擎基准报告](docs/v1-benchmark.md) 与 [V2 管线验证报告](docs/v2-pipeline-report.md)。
 - 仓库：远程 `lexvox`（GitHub 公开仓），本切片分支 `feat/v0-scaffold`，基于 `main` 的 `a0a5632`。
 
 ## 1. 项目概览
@@ -26,9 +26,10 @@
 | `PROJECT_STATE.md` | 本文件，与 spec 同步 |
 | `.gitignore` | 已排除 Cargo 构建目录、`dist/` 打包目录和四类压缩模型数据 |
 | `assets/design/` | 首轮美术资产已合入（A/B/C 三稿、macOS/Windows 图标、九页设置 HTML 原型、五态语音图标规格；配色与分工暂定，代码中集中入口便于一处替换） |
-| 代码 / Cargo 工程 | §12.1 九个 crate。`lexvox-asr`（引擎 trait + 锁定 rev `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` 的 TinyASR v10 适配 + `bench_zh` 流式基准）、`lexvox-models` 与 `lexvox-app`（主题/资产/九页设置窗/五态悬浮窗/托盘）有实现，另六个为占位；**麦克风采集、热键监听、上屏与设置页占位接真尚未接入** |
+| 代码 / Cargo 工程 | §12.1 九个 crate。`lexvox-asr`（TinyASR v10 适配 + `bench_zh`）、`lexvox-models`、`lexvox-audio`（cpal 麦克风 + WAV/合成源 + 重采样 + 环形缓冲）、`lexvox-hotkey`（macOS CGEventTap / Win WH_KEYBOARD_LL 骨架 + 状态机 + 探测/模拟接口）、`lexvox-core`（VAD/双通道端点/120s 续段/待上屏队列/运行时）与 `lexvox-app`（五态悬浮窗实时预览 + 自动加载活动模型 + 托盘/九页设置窗）均已实现；`lexvox-inject`、`lexvox-lexicon`、`lexvox-store` 待 V3/V4 接入 |
 | 开发用 `zh` 模型（本机用户目录，未进 git） | 已从 HF `TelegramMessenger/TinyASR`（rev `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`）下载全套 4 文件（压缩 43.78 MB / 解压 57.31 MB）至 `~/Library/Application Support/LexVox/models/tinyasr-zh/`，附 `manifest.json` 与 `SHA256SUMS`（详细 sha256 与许可证见 `docs/v1-benchmark.md`）；内置进安装包留待后续打包切片 |
 | `docs/v1-benchmark.md` | V1 实测报告：引擎/模型校验、参数量（74.56M）、`zh-Hans` 178 个 ASCII 子词核查、首字/RTF/RSS 数据与 4 句 TTS 法律句对照 |
+| `docs/v2-pipeline-report.md` | V2 实测报告：41 项测试汇总、文件音频端到端冒烟对照、首字延迟 656.0 ms 与稳态 RSS 171.95 MB 数据、预览/定稿双态截图（`docs/v2-floating-preview.png`、`docs/v2-floating-finalized.png`）与未真机验证清单 |
 | macOS 安装包（`dist/`，未进 git） | 已通过 `scripts/package-macos.sh` 生成 `dist/LexVox.app`、`dist/LexVox-0.1.0-macos-arm64.dmg`、`dist/LexVox-0.1.0-macos-arm64.zip`（Bundle ID `com.lexvox.app`，显示名 `LexVox`）；**仅 ad-hoc 本地签名、未经 Developer ID 公证，换机分发前需正规签名** |
 
 ## 3. 决策记录摘要（全文见 spec §16）
@@ -81,17 +82,18 @@
 
 - 构建和启动空壳用 `cargo build --release`、`cargo run --release -p lexvox-app`。关闭设置窗后可从托盘或悬浮窗重新打开，从托盘退出；右键悬浮窗或在「聆听」页可预览五态视觉。
 - macOS 本地打包用 `./scripts/package-macos.sh`（产出 `dist/LexVox.app`、`dist/LexVox-0.1.0-macos-arm64.dmg`、`dist/LexVox-0.1.0-macos-arm64.zip`，仅 ad-hoc 本地签名）。
-- 运行全部测试用 `cargo test`（当前共 25 项：加载器 12 项 + 应用 6 项 + `lexvox-asr` 单元 3 项与集成 4 项；无本地 `zh` 模型时 3 项真模型集成测试自动优雅跳过，存在模型时全量真跑）。聚焦引擎用 `cargo test -p lexvox-asr`，聚焦加载器用 `cargo test -p lexvox-models`。
+- 运行全部测试用 `cargo test`（当前共 41 项：加载器 12 项 + 应用 7 项 + `lexvox-asr` 7 项 + `lexvox-audio` 4 项 + `lexvox-hotkey` 5 项 + `lexvox-core` 6 项；无本地 `zh` 模型时真模型集成测试自动优雅跳过，存在模型时全量真跑）。
+- 端到端文件音频冒烟用 `cargo build --release -p lexvox-app && ./target/release/lexvox-app --audio-file <16k.wav> --auto-trigger --no-settings --simulated-hotkey`。
 - 运行 V1 中文流式基准用 `cargo run --release -p lexvox-asr --example bench_zh -- --threads 8 --low-cpu --repeats 5`（默认读取 `~/Library/Application Support/LexVox/models/tinyasr-zh`，亦可用 `--model-dir` 或 `LEXVOX_MODEL_DIR` 指定）。
 - macOS 交叉检查用 `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`，需要先安装该 Rust 目标。Windows 链接、打包与运行均待真机验证。
 
 ## 7. 风险与下一步
 
 当前风险：
-- 麦克风采集、全局热键监听、文本上屏、法律词表与后处理、内置中文模型打包封进安装包均尚未接入；设置窗仅「识别与模型」页的打开文件夹/扫描校验为真实逻辑，其余页面仍为「即将推出」占位（后续切片接真）。
-- V1 实测关键发现：`zh.tzf` 无 `eou_head.*`（依赖 1.6s 静音兜底/`finish()`）；`low_cpu=false` 时连续长句因 320ms 周期重解码使流式 RTF 达 0.34–0.43，建议 V3 默认或可选启用 `low_cpu=true`（RTF 0.1189–0.2040）；`zh.tzf` 本体直接输出阿拉伯数字（如「第356条」「5万元整」），若需中文法律数字需 V6 规则反向转换；上游 `tinyasr` git 仓库体积约 1.9 GB，后续 CI 需 vendor 化。
-- V1 未完成项：`yue`/`en-es-it-pt` 包未下载（按切片边界不下载无关模型），故三包载入耗时对比与 §14.2 真人录音正式 CER 留待后续样本集任务。
+- 目标应用真实上屏与回改策略（V3）、法律词表偏置与同音/别名纠错（V3）、设置页全页接真与首次改键引导界面（V4）、内置中文模型封进安装包与双平台公证签名（V5）均尚未接入；设置窗目前仅「识别与模型」目录扫描及「聆听」页管线状态/模拟触发为真实逻辑。
+- V2 未真机验证项：macOS 真实物理 Fn / Option+Space 按键拦截、真实麦克风人声采集与长时压测、Windows 真机 WASAPI / `WH_KEYBOARD_LL` 与 Tier 2 RSS 均代码就绪待真机实测（本棒以文件音频源 + 模拟触发验收完整应用管线）。
+- V1/V2 实测口径提示：`zh.tzf` 无 `eou_head.*`（V2 已启用 1.6 s 能量 VAD 静音兜底 + `finish()` 双保险）；为守住 §13 Tier 1 RTF ≤ 0.30 目标，V2 默认 `low_cpu=true`（实测首字预览 656.0 ms、稳态 RSS 中位 171.95 MB / `phys_footprint` 116.90 MB）；`zh.tzf` 原生输出阿拉伯数字，法律中文数字格式需后续后处理层反向转换；上游 `tinyasr` git 仓库约 1.9 GB，后续 CI 需 vendor 化。
+- `yue`/`en-es-it-pt` 包未下载（按切片边界不下载无关模型），三包对比与 §14.2 真人录音正式 CER 留待后续任务。
 - macOS 安装包目前仅 ad-hoc 本地签名、未经 Developer ID 签名与公证，仅限本机验证，换机分发前需正规签名。
-- G1 双平台 RSS 仍缺 Windows 真机样本（macOS 另开设置窗初段 ~96–104MB 峰值已定位为窗口创建瞬态图形缓冲与只读字库映射，约 30s 后系统回收回落至 ~51.6MB 稳态）。
 
-下一步推进 V2/V3 切片（麦克风采集与热键状态机、词表偏置与纠错、应用层接入 `lexvox-asr` 与设置页接真），并在 Windows 真机构建采样。M0 尚未整体验收。
+下一步推进 V3 切片（目标应用合成键入/粘贴上屏、法律词表 23,762 词偏置与同音/别名纠错、审计四文本）与 V4 设置全页接真。
