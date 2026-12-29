@@ -3,7 +3,7 @@
 > 跨对话事实源：任何新对话/新会话动手前先读本文件，再读 `docs/spec.md`（定稿 v1.0）。两文件口径一致，如有冲突以 spec 定稿为准并立即修正本文件。
 
 - 最后更新：2026-12-29
-- 当前阶段：**M0 骨架切片**，L1 夹具已验证，G1 尚缺 Windows 真机数据。详见 [V0 验证报告](docs/v0-verification.md)。
+- 当前阶段：**M0 骨架切片 + 首轮美术整合与 macOS 本地打包完成**。L1 夹具已验证，美术资产（Logo 三稿、九页设置原型、五态语音图标规格）已合入并接入 `lexvox-app`，macOS 已组装并真机验通 `LexVox.app` / `.dmg` / `.zip`（仅 ad-hoc 本地签名）；真实识别引擎、录音、上屏及 Windows 真机数据均仍待后续。详见 [V0 验证报告](docs/v0-verification.md)。
 - 仓库：远程 `lexvox`（GitHub 公开仓），本切片分支 `feat/v0-scaffold`，基于 `main` 的 `a0a5632`。
 
 ## 1. 项目概览
@@ -24,8 +24,10 @@
 |---|---|
 | `docs/spec.md` | **v1.0 定稿**（D1–D10 已拍板，§16 决策记录；含 §4.5 模型热拔插设计） |
 | `PROJECT_STATE.md` | 本文件，与 spec 同步 |
-| `.gitignore` | 已排除 Cargo 构建目录和四类压缩模型数据 |
-| 代码 / Cargo 工程 | §12.1 九个 crate。仅 `lexvox-models`、`lexvox-app` 有实现，另七个为占位 |
+| `.gitignore` | 已排除 Cargo 构建目录、`dist/` 打包目录和四类压缩模型数据 |
+| `assets/design/` | 首轮美术资产已合入（A/B/C 三稿、macOS/Windows 图标、九页设置 HTML 原型、五态语音图标规格；配色与分工暂定，代码中集中入口便于一处替换） |
+| 代码 / Cargo 工程 | §12.1 九个 crate。`lexvox-models` 与 `lexvox-app`（主题/资产/九页设置窗/五态悬浮窗/托盘）有实现，另七个为占位；**真实识别引擎、录音采集与上屏尚未接入** |
+| macOS 安装包（`dist/`，未进 git） | 已通过 `scripts/package-macos.sh` 生成 `dist/LexVox.app`、`dist/LexVox-0.1.0-macos-arm64.dmg`、`dist/LexVox-0.1.0-macos-arm64.zip`（Bundle ID `com.lexvox.app`，显示名 `LexVox`）；**仅 ad-hoc 本地签名、未经 Developer ID 公证，换机分发前需正规签名** |
 
 ## 3. 决策记录摘要（全文见 spec §16）
 
@@ -75,12 +77,16 @@
 
 在工作区根目录执行。
 
-- 构建和启动空壳用 `cargo build --release`、`cargo run --release -p lexvox-app`。关闭设置窗后可从托盘或悬浮窗重新打开，从托盘退出。
-- 运行全部测试用 `cargo test`，聚焦加载器用 `cargo test -p lexvox-models`。夹具在临时目录生成，无需准备任何真实模型。
-- macOS 交叉检查用 `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`，需要先安装该 Rust 目标。Windows 链接和运行待真机验证。
+- 构建和启动空壳用 `cargo build --release`、`cargo run --release -p lexvox-app`。关闭设置窗后可从托盘或悬浮窗重新打开，从托盘退出；右键悬浮窗或在「聆听」页可预览五态视觉。
+- macOS 本地打包用 `./scripts/package-macos.sh`（产出 `dist/LexVox.app`、`dist/LexVox-0.1.0-macos-arm64.dmg`、`dist/LexVox-0.1.0-macos-arm64.zip`，仅 ad-hoc 本地签名）。
+- 运行全部测试用 `cargo test`（当前共 18 项：加载器 12 项 + 应用资源/动效/字体/导航 6 项），聚焦加载器用 `cargo test -p lexvox-models`。夹具在临时目录生成，无需准备任何真实模型。
+- macOS 交叉检查用 `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`，需要先安装该 Rust 目标。Windows 链接、打包与运行均待真机验证。
 
 ## 7. 风险与下一步
 
-当前风险为 G1 双平台 RSS 仍缺 Windows 真机样本，TinyASR 锁定、真实包冒烟与性能基准、双平台上屏兼容矩阵均未验证。
+当前风险：
+- 真实引擎（TinyASR 锁定与接入）、麦克风采集、热键监听、文本上屏、内置中文模型权重封装均尚未接入；设置窗仅「识别与模型」页的打开文件夹/扫描校验为真实逻辑，其余页面标为「即将推出」。
+- macOS 安装包目前仅 ad-hoc 本地签名、未经 Developer ID 签名与公证，仅限本机验证，换机分发前需正规签名。
+- G1 双平台 RSS 仍缺 Windows 真机样本（macOS 另开设置窗初段 ~96–104MB 峰值已定位为窗口创建瞬态图形缓冲与只读字库映射，约 30s 后系统回收回落至 ~51.6MB 稳态）。
 
-下一步需在 Windows 真机构建并采样，补齐 V0 平台 trait、双平台 CI 和内置模型打包验证。M0 尚未整体验收。
+下一步需等待负责人确认首轮美术原图比例与配色（如微调仅改 `theme.rs`/`assets.rs`），并在 Windows 真机构建采样、推进 V1 基准与 V3/V4 真实采集和模型引擎接线。M0 尚未整体验收。
