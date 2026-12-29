@@ -1388,6 +1388,7 @@ dependencies = [
  "eframe",
  "lexvox-models",
  "memmap2",
+ "png 0.17.16",
  "tray-icon",
 ]
 
