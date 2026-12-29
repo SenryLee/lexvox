@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*~
+
+# Build / dependencies (按实际技术栈补充)
+build/
+dist/
+DerivedData/
+node_modules/
+__pycache__/
+*.pyc
+.venv/
