@@ -37,29 +37,41 @@ pub struct LexiconStats {
     pub license: &'static str,
 }
 
-/// 词库内单条索引项。
+/// 词库内单条规范词存储项（仅存一份，所有索引均通过 `u32` 下标引用以极度压缩常驻内存）。
 #[derive(Clone, Debug)]
 pub struct IndexedTerm {
     pub term: String,
-    pub char_len: usize,
-    pub sectors: Vec<String>,
+    pub char_len: u8,
+    pub sector_ids: Vec<u8>,
     pub is_statutory_canon: bool,
 }
 
-/// 编译后的内存法律词库（23,762 词 + 17 板块 + 拼音同音/近音索引）。
+/// 编译后的内存法律词库（23,762 词 + 17 板块 + 紧致 `u32` 下标拼音同音/近音索引）。
 pub struct LegalLexicon {
     raw_term_count: usize,
     sectors_ordered: Vec<String>,
-    /// 所有规范词条 -> 所属板块列表（不含被清洗降级的非规范异形）。
-    term_sectors: HashMap<String, Vec<String>>,
-    /// 按板块归类的词条列表（用于第①层 32 短语解码偏置选取）。
-    sector_terms: HashMap<String, Vec<String>>,
+    /// 单份词条主表（所有索引通过 `u32` 引用，避免重复克隆字符串导致内存膨胀）。
+    terms: Vec<IndexedTerm>,
+    /// 词文本 -> 主表下标。
+    term_index: HashMap<String, u32>,
+    /// 板块下标 -> 词条下标列表（用于第①层 32 短语解码偏置选取）。
+    sector_terms: Vec<Vec<u32>>,
     /// 非规范异形 -> `(法定规范词, 归属板块)`。
     non_statutory_variants: HashMap<String, (String, String)>,
-    /// 无调全拼键 -> 候选规范词列表（2..=12 字全量覆盖）。
-    by_plain_pinyin: HashMap<String, Vec<IndexedTerm>>,
-    /// 近音归一化键 -> 候选规范词列表（仅 ≥3 字，防止 2 字短词近音误伤）。
-    by_fuzzy_pinyin: HashMap<String, Vec<IndexedTerm>>,
+    /// 无调全拼 FNV-1a 64-bit 哈希键 -> 候选词主表下标（2..=12 字全量覆盖，避免数万份拼音 String 堆分配）。
+    by_plain_pinyin: HashMap<u64, Vec<u32>>,
+    /// 近音归一化 FNV-1a 64-bit 哈希键 -> 候选词主表下标（仅 ≥3 字，防止 2 字短词近音误伤）。
+    by_fuzzy_pinyin: HashMap<u64, Vec<u32>>,
+}
+
+/// 稳定的 64 位 FNV-1a 拼音键哈希（查找后始终由 `compare_hanzi_phonetics` 做逐字精确复验，零误撞风险）。
+pub fn hash_pinyin_key(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl LegalLexicon {
@@ -71,15 +83,31 @@ impl LegalLexicon {
     /// 从 `term\tsector1,sector2` TSV 文本构建词库与拼音索引。
     pub fn from_tsv(tsv: &str) -> Self {
         let mut raw_term_count = 0usize;
-        let mut sectors_seen: HashSet<String> = HashSet::new();
+        let mut sector_to_id: HashMap<String, u8> = HashMap::new();
         let mut sectors_ordered: Vec<String> = Vec::new();
-        let mut term_sectors: HashMap<String, Vec<String>> = HashMap::with_capacity(24_000);
-        let mut sector_terms: HashMap<String, Vec<String>> = HashMap::new();
+        let mut sector_terms: Vec<Vec<u32>> = Vec::new();
+        let mut terms: Vec<IndexedTerm> = Vec::with_capacity(24_000);
+        let mut term_index: HashMap<String, u32> = HashMap::with_capacity(24_000);
 
         let variant_map: HashMap<&str, (&str, &str)> = STATUTORY_CANON_RULES
             .iter()
             .map(|&(variant, canon, sector)| (variant, (canon, sector)))
             .collect();
+
+        let intern_sector = |name: &str,
+                             sector_to_id: &mut HashMap<String, u8>,
+                             sectors_ordered: &mut Vec<String>,
+                             sector_terms: &mut Vec<Vec<u32>>|
+         -> u8 {
+            if let Some(&id) = sector_to_id.get(name) {
+                return id;
+            }
+            let id = sectors_ordered.len() as u8;
+            sectors_ordered.push(name.to_owned());
+            sector_terms.push(Vec::new());
+            sector_to_id.insert(name.to_owned(), id);
+            id
+        };
 
         for line in tsv.lines() {
             let trimmed = line.trim();
@@ -93,95 +121,120 @@ impl LegalLexicon {
             }
             raw_term_count += 1;
 
-            let sectors: Vec<String> = parts
+            let sec_ids: Vec<u8> = parts
                 .next()
                 .map(|raw| {
                     raw.split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
+                        .map(|s| {
+                            intern_sector(s, &mut sector_to_id, &mut sectors_ordered, &mut sector_terms)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-
-            for sec in &sectors {
-                if sectors_seen.insert(sec.clone()) {
-                    sectors_ordered.push(sec.clone());
-                }
-            }
 
             // 非规范异形不进入规范词集合（保留在 non_statutory_variants 以便在法律语境纠向法定词）。
             if variant_map.contains_key(term) {
                 continue;
             }
 
-            let entry = term_sectors.entry(term.to_owned()).or_default();
-            for sec in sectors {
-                if !entry.contains(&sec) {
-                    entry.push(sec.clone());
-                    sector_terms.entry(sec).or_default().push(term.to_owned());
+            if let Some(&idx) = term_index.get(term) {
+                let entry = &mut terms[idx as usize];
+                for sid in sec_ids {
+                    if !entry.sector_ids.contains(&sid) {
+                        entry.sector_ids.push(sid);
+                        sector_terms[sid as usize].push(idx);
+                    }
                 }
+            } else {
+                let idx = terms.len() as u32;
+                let char_len = term.chars().count().min(u8::MAX as usize) as u8;
+                let mut uniq_sids = Vec::new();
+                for sid in sec_ids {
+                    if !uniq_sids.contains(&sid) {
+                        uniq_sids.push(sid);
+                        sector_terms[sid as usize].push(idx);
+                    }
+                }
+                term_index.insert(term.to_owned(), idx);
+                terms.push(IndexedTerm {
+                    term: term.to_owned(),
+                    char_len,
+                    sector_ids: uniq_sids,
+                    is_statutory_canon: false,
+                });
             }
         }
 
         // 补充法定规范词条（如上游漏单列的「赠与」「订立」等）。
-        let mut statutory_canon_set: HashSet<String> = HashSet::new();
         let mut non_statutory_variants: HashMap<String, (String, String)> = HashMap::new();
         for &(variant, canon, sector) in STATUTORY_CANON_RULES {
-            statutory_canon_set.insert(canon.to_owned());
             non_statutory_variants.insert(variant.to_owned(), (canon.to_owned(), sector.to_owned()));
-            if sectors_seen.insert(sector.to_owned()) {
-                sectors_ordered.push(sector.to_owned());
-            }
-            let entry = term_sectors.entry(canon.to_owned()).or_default();
-            let sec_str = sector.to_owned();
-            if !entry.contains(&sec_str) {
-                entry.insert(0, sec_str.clone());
-                let list = sector_terms.entry(sec_str).or_default();
-                if !list.iter().any(|t| t == canon) {
-                    list.insert(0, canon.to_owned());
+            let sid = intern_sector(
+                sector,
+                &mut sector_to_id,
+                &mut sectors_ordered,
+                &mut sector_terms,
+            );
+            if let Some(&idx) = term_index.get(canon) {
+                let entry = &mut terms[idx as usize];
+                entry.is_statutory_canon = true;
+                if !entry.sector_ids.contains(&sid) {
+                    entry.sector_ids.insert(0, sid);
+                    sector_terms[sid as usize].insert(0, idx);
                 }
+            } else {
+                let idx = terms.len() as u32;
+                let char_len = canon.chars().count().min(u8::MAX as usize) as u8;
+                term_index.insert(canon.to_owned(), idx);
+                terms.push(IndexedTerm {
+                    term: canon.to_owned(),
+                    char_len,
+                    sector_ids: vec![sid],
+                    is_statutory_canon: true,
+                });
+                sector_terms[sid as usize].insert(0, idx);
             }
         }
 
-        // 构建拼音同音与近音索引（长度 2..=12 字）。
-        let mut by_plain_pinyin: HashMap<String, Vec<IndexedTerm>> = HashMap::with_capacity(22_000);
-        let mut by_fuzzy_pinyin: HashMap<String, Vec<IndexedTerm>> = HashMap::with_capacity(18_000);
+        // 构建紧致拼音同音与近音索引（u64 哈希键 + u32 下标，零冗余 String 堆分配；长度 2..=12 字）。
+        let mut by_plain_pinyin: HashMap<u64, Vec<u32>> = HashMap::with_capacity(22_000);
+        let mut by_fuzzy_pinyin: HashMap<u64, Vec<u32>> = HashMap::with_capacity(18_000);
 
-        for (term, sectors) in &term_sectors {
-            let char_len = term.chars().count();
-            if !(2..=12).contains(&char_len) || !is_all_cjk(term) {
+        for (i, entry) in terms.iter().enumerate() {
+            let idx = i as u32;
+            let char_len = entry.char_len as usize;
+            if !(2..=12).contains(&char_len) || !is_all_cjk(&entry.term) {
                 continue;
             }
-            let indexed = IndexedTerm {
-                term: term.clone(),
-                char_len,
-                sectors: sectors.clone(),
-                is_statutory_canon: statutory_canon_set.contains(term),
-            };
-            let plain_keys = plain_pinyin_keys(term);
-            let mut fuzzy_seen: HashSet<String> = HashSet::new();
+            let plain_keys = plain_pinyin_keys(&entry.term);
+            let mut plain_seen: HashSet<u64> = HashSet::new();
+            let mut fuzzy_seen: HashSet<u64> = HashSet::new();
             for key in plain_keys {
-                by_plain_pinyin
-                    .entry(key.clone())
-                    .or_default()
-                    .push(indexed.clone());
+                let ph = hash_pinyin_key(&key);
+                if plain_seen.insert(ph) {
+                    by_plain_pinyin.entry(ph).or_default().push(idx);
+                }
                 if char_len >= 3 {
-                    let fk = fuzzy_pinyin_key(&key);
-                    if fuzzy_seen.insert(fk.clone()) {
-                        by_fuzzy_pinyin
-                            .entry(fk)
-                            .or_default()
-                            .push(indexed.clone());
+                    let fh = hash_pinyin_key(&fuzzy_pinyin_key(&key));
+                    if fuzzy_seen.insert(fh) {
+                        by_fuzzy_pinyin.entry(fh).or_default().push(idx);
                     }
                 }
             }
         }
 
+        by_plain_pinyin.shrink_to_fit();
+        by_fuzzy_pinyin.shrink_to_fit();
+        term_index.shrink_to_fit();
+        terms.shrink_to_fit();
+
         Self {
             raw_term_count,
             sectors_ordered,
-            term_sectors,
+            terms,
+            term_index,
             sector_terms,
             non_statutory_variants,
             by_plain_pinyin,
@@ -192,7 +245,7 @@ impl LegalLexicon {
     pub fn stats(&self) -> LexiconStats {
         LexiconStats {
             raw_term_count: self.raw_term_count,
-            canonical_term_count: self.term_sectors.len(),
+            canonical_term_count: self.terms.len(),
             sector_count: self.sectors_ordered.len(),
             pinyin_bucket_count: self.by_plain_pinyin.len(),
             source_url: LEXICON_SOURCE_URL,
@@ -205,19 +258,36 @@ impl LegalLexicon {
         &self.sectors_ordered
     }
 
-    pub fn terms_in_sector(&self, sector: &str) -> &[String] {
-        self.sector_terms
-            .get(sector)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub fn sector_name(&self, sid: u8) -> &str {
+        self.sectors_ordered
+            .get(sid as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn terms_in_sector(&self, sector: &str) -> Vec<&str> {
+        let Some(sid) = self.sectors_ordered.iter().position(|s| s == sector) else {
+            return Vec::new();
+        };
+        self.sector_terms[sid]
+            .iter()
+            .map(|&idx| self.terms[idx as usize].term.as_str())
+            .collect()
     }
 
     pub fn is_canonical_term(&self, term: &str) -> bool {
-        self.term_sectors.contains_key(term)
+        self.term_index.contains_key(term)
     }
 
-    pub fn sectors_of(&self, term: &str) -> Option<&[String]> {
-        self.term_sectors.get(term).map(Vec::as_slice)
+    pub fn sectors_of(&self, term: &str) -> Option<Vec<&str>> {
+        let &idx = self.term_index.get(term)?;
+        Some(
+            self.terms[idx as usize]
+                .sector_ids
+                .iter()
+                .map(|&sid| self.sector_name(sid))
+                .collect(),
+        )
     }
 
     pub fn statutory_canonical_for(&self, variant: &str) -> Option<(&str, &str)> {
@@ -226,17 +296,17 @@ impl LegalLexicon {
             .map(|(canon, sec)| (canon.as_str(), sec.as_str()))
     }
 
-    pub fn lookup_plain_pinyin(&self, key: &str) -> &[IndexedTerm] {
+    pub fn lookup_plain_pinyin(&self, key: &str) -> Vec<&IndexedTerm> {
         self.by_plain_pinyin
-            .get(key)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+            .get(&hash_pinyin_key(key))
+            .map(|idxs| idxs.iter().map(|&i| &self.terms[i as usize]).collect())
+            .unwrap_or_default()
     }
 
-    pub fn lookup_fuzzy_pinyin(&self, key: &str) -> &[IndexedTerm] {
+    pub fn lookup_fuzzy_pinyin(&self, key: &str) -> Vec<&IndexedTerm> {
         self.by_fuzzy_pinyin
-            .get(key)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+            .get(&hash_pinyin_key(key))
+            .map(|idxs| idxs.iter().map(|&i| &self.terms[i as usize]).collect())
+            .unwrap_or_default()
     }
 }

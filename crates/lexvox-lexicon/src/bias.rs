@@ -74,7 +74,7 @@ pub fn select_bias_phrases(
         let sector_pools: Vec<Vec<&str>> = cfg
             .enabled_sectors
             .iter()
-            .map(|sec| collect_ranked_sector_terms(lexicon.terms_in_sector(sec)))
+            .map(|sec| collect_ranked_sector_terms(&lexicon.terms_in_sector(sec)))
             .filter(|pool| !pool.is_empty())
             .collect();
 
@@ -106,7 +106,7 @@ pub fn select_bias_phrases(
 
     // Tier 3: 综合板块补齐剩余槽位
     if out.phrases.len() < MAX_TINYASR_BIAS_PHRASES {
-        for cand in collect_ranked_sector_terms(lexicon.terms_in_sector("综合")) {
+        for cand in collect_ranked_sector_terms(&lexicon.terms_in_sector("综合")) {
             if out.phrases.len() >= MAX_TINYASR_BIAS_PHRASES {
                 break;
             }
@@ -127,9 +127,10 @@ fn is_bias_eligible_phrase(term: &str) -> bool {
 }
 
 /// 从指定板块筛选适合解码偏置的词条，优先 3–5 字高区分度法律术语，其次 2 字与 6 字术语。
-fn collect_ranked_sector_terms(raw: &[String]) -> Vec<&str> {
-    let mut ranked: Vec<(u8, usize, &str)> = raw
+fn collect_ranked_sector_terms<'a>(raw: &[&'a str]) -> Vec<&'a str> {
+    let mut ranked: Vec<(u8, usize, &'a str)> = raw
         .iter()
+        .copied()
         .enumerate()
         .filter(|(_, t)| {
             let len = t.chars().count();
@@ -144,7 +145,7 @@ fn collect_ranked_sector_terms(raw: &[String]) -> Vec<&str> {
                 5 => 2,
                 _ => 3,
             };
-            (tier, idx, t.as_str())
+            (tier, idx, t)
         })
         .collect();
     ranked.sort_by_key(|&(tier, idx, _)| (tier, idx));

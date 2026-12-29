@@ -427,6 +427,9 @@ impl PipelineRuntime {
                             dispatcher.as_ref(),
                             false,
                         );
+                        drop(coord);
+                        drop(active);
+                        release_transient_heap();
                         publish(final_snap);
                     }
 
@@ -443,6 +446,18 @@ impl PipelineRuntime {
             snapshot: shared_snap,
             thread: Some(handle),
         })
+    }
+}
+
+fn release_transient_heap() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
 

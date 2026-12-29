@@ -245,8 +245,8 @@ impl PostProcessor {
                         }
                         if let Some(secs) = builtin_secs {
                             for s in secs {
-                                if sector_seen.insert(s.clone()) {
-                                    sectors.push(s.clone());
+                                if sector_seen.insert(s.to_owned()) {
+                                    sectors.push(s.to_owned());
                                 }
                             }
                         }
@@ -587,6 +587,7 @@ impl PostProcessor {
                 for pk in &span_plain_keys {
                     for cand in self.lexicon.lookup_plain_pinyin(pk) {
                         if let Some((score, kind, reason)) = score_builtin_candidate(
+                            &self.lexicon,
                             span,
                             cand,
                             &active_sectors,
@@ -602,6 +603,7 @@ impl PostProcessor {
                         let fk = fuzzy_pinyin_key(pk);
                         for cand in self.lexicon.lookup_fuzzy_pinyin(&fk) {
                             if let Some((score, kind, reason)) = score_builtin_candidate(
+                                &self.lexicon,
                                 span,
                                 cand,
                                 &active_sectors,
@@ -655,7 +657,9 @@ impl PostProcessor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_builtin_candidate(
+    lexicon: &LegalLexicon,
     span: &str,
     cand: &IndexedTerm,
     active_sectors: &HashSet<&str>,
@@ -673,7 +677,7 @@ fn score_builtin_candidate(
         return None;
     }
 
-    let len = cand.char_len;
+    let len = cand.char_len as usize;
     // 内置词库的普通 2 字词非法定清洗规则不做激进替换，严防日常同音短词误伤
     if len <= 2 && short_word_protection && !cand.is_statutory_canon {
         return None;
@@ -707,13 +711,13 @@ fn score_builtin_candidate(
 
     // 板块加成（当前选中板块 > 句中共现板块）
     let in_active_sector = cand
-        .sectors
+        .sector_ids
         .iter()
-        .any(|s| active_sectors.contains(s.as_str()));
+        .any(|&sid| active_sectors.contains(lexicon.sector_name(sid)));
     let in_sentence_sector = cand
-        .sectors
+        .sector_ids
         .iter()
-        .any(|s| sentence_sectors.contains(s.as_str()));
+        .any(|&sid| sentence_sectors.contains(lexicon.sector_name(sid)));
 
     if in_active_sector {
         score += 0.14;
@@ -745,6 +749,11 @@ fn score_builtin_candidate(
     } else {
         EditKind::Homophone
     };
+    let sector_names: Vec<&str> = cand
+        .sector_ids
+        .iter()
+        .map(|&sid| lexicon.sector_name(sid))
+        .collect();
     let reason = format!(
         "内置法律词库{}匹配（板块：{}，词长 {}）",
         if kind == EditKind::NearHomophone {
@@ -752,7 +761,7 @@ fn score_builtin_candidate(
         } else {
             "同音"
         },
-        cand.sectors.join("/"),
+        sector_names.join("/"),
         len
     );
     Some((score.min(0.97), kind, reason))

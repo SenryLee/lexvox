@@ -13,6 +13,7 @@ use lexvox_core::{PipelineSnapshot, PreviewDisplayMode};
 
 pub const FLOATING_SIZE: [f32; 2] = [264.0, 44.0];
 pub const FLOATING_EXPANDED_SIZE: [f32; 2] = [468.0, 164.0];
+pub const FLOATING_ERROR_SIZE: [f32; 2] = [468.0, 214.0];
 
 pub struct FloatingModel<'a> {
     pub state: VoiceState,
@@ -40,7 +41,9 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
         || !model.snapshot.last_injected_text.is_empty()
         || model.snapshot.error_message.is_some();
 
-    let desired_size = if show_detail {
+    let desired_size = if model.state == VoiceState::Error {
+        FLOATING_ERROR_SIZE
+    } else if show_detail {
         FLOATING_EXPANDED_SIZE
     } else {
         FLOATING_SIZE

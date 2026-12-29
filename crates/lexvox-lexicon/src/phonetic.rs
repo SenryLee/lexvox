@@ -67,7 +67,7 @@ pub fn plain_pinyin_keys(term: &str) -> Vec<String> {
         let mut next = Vec::new();
         for prefix in &acc {
             for syl in &choices {
-                if next.len() >= 8 {
+                if next.len() >= 4 {
                     break;
                 }
                 let mut s = prefix.clone();
