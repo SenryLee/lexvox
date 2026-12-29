@@ -532,6 +532,7 @@ enum PickTarget {
 enum Event {
     Menu(MenuEvent),
     Scanned(Vec<Row>),
+    InputDevices(Vec<InputDeviceInfo>),
     ModelLoaded {
         id: String,
         label: String,
@@ -694,7 +695,20 @@ impl Shell {
         let model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>> = Arc::new(ModelSlot::new());
         let preferred_mic = Arc::new(Mutex::new(app_cfg.listen.mic_device.clone()));
         let mic_permission = check_microphone_permission();
-        let input_devices = list_input_devices();
+        let input_devices: Vec<InputDeviceInfo> = Vec::new();
+        // macOS 在未获麦克风授权前枚举 cpal::input_devices 会触发 AudioUnit TCC 阻塞主线程；
+        // 仅在已授权（或非 macOS）时后台异步枚举输入设备，确保冷启动与窗口首帧零阻塞。
+        if matches!(
+            mic_permission,
+            MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
+        ) {
+            let dev_notify = notify.clone();
+            let _ = thread::Builder::new()
+                .name("lexvox-audio-enum".into())
+                .spawn(move || {
+                    dev_notify(Event::InputDevices(list_input_devices()));
+                });
+        }
 
         // 音频源工厂：默认接入 cpal 系统/指定麦克风，传入 `--audio-file` 时切换为文件音频源。
         let (audio_status_text, source_factory): (String, AudioSourceFactory) =
@@ -1182,7 +1196,20 @@ impl Shell {
                     self.pipeline.update_trigger_config(tcfg);
                 }
                 SettingAction::RefreshInputDevices => {
-                    self.input_devices = list_input_devices();
+                    self.mic_permission = check_microphone_permission();
+                    if matches!(
+                        self.mic_permission,
+                        MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
+                    ) {
+                        let tx = self.event_tx.clone();
+                        let ctx_bg = ctx.clone();
+                        let _ = thread::Builder::new()
+                            .name("lexvox-audio-enum".into())
+                            .spawn(move || {
+                                let _ = tx.send(Event::InputDevices(list_input_devices()));
+                                ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
+                            });
+                    }
                 }
                 SettingAction::SaveMicDevice => {
                     self.save_config();
@@ -1736,6 +1763,9 @@ impl eframe::App for Shell {
                     self.rows = rows;
                     self.scanning = false;
                     should_autoload = true;
+                }
+                Event::InputDevices(devices) => {
+                    self.input_devices = devices;
                 }
                 Event::ModelLoaded {
                     id,
