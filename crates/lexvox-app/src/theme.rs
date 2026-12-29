@@ -356,7 +356,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for &(val, label) in options {
                     let active = *current == val;

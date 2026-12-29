@@ -679,7 +679,7 @@ fn page_general(
         let key_desc = if cfg!(windows) {
             "Windows 默认主键 Right Ctrl，备用 Ctrl + Space。"
         } else {
-            "macOS 默认主键 Fn / 🌐，第三方键盘可一键切换 Option + Space。"
+            "macOS 默认主键 Fn / Globe，第三方键盘可一键切换 Option + Space。"
         };
         setting_row(ui, "触发键", Some(key_desc), |ui| {
             if theme::action_button(ui, "更改触发键", None, false, true).clicked() {

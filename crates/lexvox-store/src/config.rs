@@ -37,7 +37,7 @@ impl TriggerKeySetting {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::MacFn => "Fn / 🌐",
+            Self::MacFn => "Fn / Globe",
             Self::MacOptionSpace => "Option + Space",
             Self::WinRightCtrl => "Right Ctrl",
             Self::WinCtrlSpace => "Ctrl + Space",
