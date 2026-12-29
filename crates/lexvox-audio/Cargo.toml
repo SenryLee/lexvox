@@ -3,3 +3,9 @@ name = "lexvox-audio"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+cpal = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
