@@ -102,6 +102,29 @@ impl AuditHistoryStore {
         &self.records
     }
 
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// 调整历史滚动保留上限；若当前条数超限则立即裁剪最旧记录并落盘。
+    pub fn set_max_entries(&mut self, max_entries: usize) -> Result<(), StoreError> {
+        self.max_entries = max_entries.max(1);
+        if self.records.len() > self.max_entries {
+            let drop_count = self.records.len() - self.max_entries;
+            self.records.drain(0..drop_count);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 从磁盘重新加载历史记录（供 UI 在管线写入新记录后刷新视图）。
+    pub fn reload(&mut self) -> Result<(), StoreError> {
+        let reopened = Self::open(&self.path, self.max_entries)?;
+        self.records = reopened.records;
+        self.next_id = reopened.next_id;
+        Ok(())
+    }
+
     pub fn append(&mut self, mut record: AuditRecord) -> Result<AuditRecord, StoreError> {
         if record.id == 0 {
             record.id = self.next_id;

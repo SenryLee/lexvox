@@ -9,14 +9,23 @@
 //! - 审计四文本历史（[`AuditHistoryStore`]，JSONL 持久化，按 §7.5/§9.3 保留四份文本与 5000 条滚动上限）。
 
 pub mod audit;
+pub mod cache;
 pub mod config;
+pub mod diag;
 pub mod lexicon;
 
 pub use audit::{AuditEdit, AuditHistoryStore, AuditRecord, DEFAULT_HISTORY_LIMIT, EditKind};
-pub use config::{
-    AppConfig, BiasStrength, ConfigStore, InjectionConfig, InjectionMode, LexiconConfig,
-    NumberNormMode,
+pub use cache::{
+    AudioCacheStore, CacheEntry, CacheUsage, CleanupReport, format_bytes, resolve_cache_dir,
+    validate_writable_dir,
 };
+pub use config::{
+    ActivationModeSetting, AdvancedConfig, AppConfig, BiasStrength, CURRENT_CONFIG_SCHEMA_VERSION,
+    CacheConfig, ConfigStore, DurationConfig, EngineConfig, FloatingDisplayMode, GeneralConfig,
+    HistoryConfig, InjectionConfig, InjectionMode, LexiconConfig, ListenConfig, LogLevel,
+    ModelConfig, NumberNormMode, TriggerKeySetting,
+};
+pub use diag::{DiagnosticLogger, redact_user_paths};
 pub use lexicon::{
     BlacklistEntry, BlacklistStore, ImportMode, ImportReport, LexiconScope, UserLexiconEntry,
     UserLexiconStore,
@@ -125,10 +134,23 @@ impl StoreDirs {
         self.history_dir().join("audit-history.jsonl")
     }
 
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn diagnostic_log_path(&self) -> PathBuf {
+        self.logs_dir().join("lexvox.log")
+    }
+
     pub fn ensure_all(&self) -> Result<(), StoreError> {
         ensure_private_dir(&self.root)?;
         ensure_private_dir(&self.lexicon_dir())?;
         ensure_private_dir(&self.history_dir())?;
+        ensure_private_dir(&self.logs_dir())?;
         Ok(())
     }
 }

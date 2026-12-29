@@ -1,7 +1,13 @@
 use lexvox_store::{
-    AppConfig, AuditEdit, AuditHistoryStore, AuditRecord, BiasStrength, BlacklistStore,
-    ConfigStore, EditKind, ImportMode, InjectionMode, LexiconScope, NumberNormMode, StoreDirs,
-    UserLexiconEntry, UserLexiconStore,
+    ActivationModeSetting, AppConfig, AudioCacheStore, AuditEdit, AuditHistoryStore, AuditRecord,
+    BiasStrength, BlacklistStore, CURRENT_CONFIG_SCHEMA_VERSION, CacheConfig, ConfigStore,
+    DiagnosticLogger, EditKind, FloatingDisplayMode, ImportMode, InjectionMode, LexiconScope,
+    LogLevel, NumberNormMode, StoreDirs, TriggerKeySetting, UserLexiconEntry, UserLexiconStore,
+    validate_writable_dir,
+};
+use std::{
+    fs,
+    time::{Duration, SystemTime},
 };
 
 #[test]
@@ -175,4 +181,244 @@ fn blacklist_config_and_audit_history_persist_across_restart() {
     assert_eq!(history_reloaded.records().len(), 2, "超过上限应滚动裁剪");
     assert_eq!(history_reloaded.records()[0].raw_commit, "原文2");
     assert_eq!(history_reloaded.records()[1].injected_text, "润色3");
+}
+
+#[test]
+fn full_v4_config_defaults_roundtrip_and_v3_schema_migration() {
+    let tmp = tempfile::tempdir().expect("创建临时目录");
+    let dirs = StoreDirs::new(tmp.path());
+
+    // 1. 默认值符合 spec §10 / D7 / D8
+    let mut store = ConfigStore::load_or_default(dirs.config_path()).unwrap();
+    let def = store.get().clone();
+    assert_eq!(def.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert!(!def.general.launch_at_login);
+    assert_eq!(def.listen.activation_mode, ActivationModeSetting::HoldOrToggle);
+    assert_eq!(def.listen.hold_threshold_ms, 300);
+    assert_eq!(def.models.default_lang, "zh-Hans");
+    assert_eq!(def.duration.soft_limit_secs, 120);
+    assert!(def.duration.auto_continue);
+    assert!(!def.duration.auto_stop_on_silence);
+    assert!(!def.cache.enabled);
+    assert_eq!(def.cache.retention_days, Some(3));
+    assert_eq!(def.cache.max_size_mb, 200);
+    assert_eq!(def.cache.max_entries, 100);
+    assert!(!def.cache.clear_on_exit);
+    assert!(def.history.enabled);
+    assert_eq!(def.history.max_entries, 5000);
+    assert!(def.engine.low_cpu);
+
+    // 2. 全部九页字段修改并持久化往返
+    {
+        let cfg = store.get_mut();
+        cfg.general.launch_at_login = true;
+        cfg.listen.primary_key = TriggerKeySetting::MacOptionSpace;
+        cfg.listen.activation_mode = ActivationModeSetting::PushToTalk;
+        cfg.listen.hold_threshold_ms = 450;
+        cfg.listen.mic_device = Some("USB Condenser Mic".into());
+        cfg.listen.chime_enabled = true;
+        cfg.listen.floating_display_mode = FloatingDisplayMode::WaveOnly;
+        cfg.listen.keyboard_tested = true;
+        cfg.models.default_lang = "zh-Hant".into();
+        cfg.models.auto_paragraph = false;
+        cfg.duration.soft_limit_secs = 240;
+        cfg.duration.auto_continue = false;
+        cfg.duration.auto_stop_on_silence = true;
+        cfg.duration.auto_stop_silence_secs = 15;
+        cfg.cache.enabled = true;
+        cfg.cache.retention_days = Some(7);
+        cfg.cache.max_size_mb = 50;
+        cfg.cache.max_entries = 25;
+        cfg.cache.clear_on_exit = true;
+        cfg.history.max_entries = 1000;
+        cfg.engine.low_cpu = false;
+        cfg.engine.threads = 4;
+        cfg.advanced.log_level = LogLevel::Debug;
+        cfg.advanced.hook_enabled = true;
+        cfg.advanced.hook_path = "/usr/bin/cat".into();
+    }
+    store.save().expect("保存完整配置");
+
+    let reloaded = ConfigStore::load_or_default(dirs.config_path()).expect("重新读取完整配置");
+    assert_eq!(reloaded.get(), store.get());
+
+    // 3. V3 (schema_version=1) 仅含 injection/lexicon 的旧配置无缝迁移至 V4
+    let v3_path = tmp.path().join("v3-config.json");
+    fs::write(
+        &v3_path,
+        r#"{
+            "schema_version": 1,
+            "injection": { "mode": "clipboard_paste", "restore_clipboard": false },
+            "lexicon": { "bias_strength": "strong", "filler_removal_enabled": true }
+        }"#,
+    )
+    .unwrap();
+    let migrated = ConfigStore::load_or_default(&v3_path).expect("应无损迁移 V3 配置");
+    assert_eq!(migrated.get().schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(migrated.get().injection.mode, InjectionMode::ClipboardPaste);
+    assert!(!migrated.get().injection.restore_clipboard);
+    assert_eq!(migrated.get().lexicon.bias_strength, BiasStrength::Strong);
+    assert!(migrated.get().lexicon.filler_removal_enabled);
+    assert_eq!(migrated.get().duration.soft_limit_secs, 120);
+    assert!(!migrated.get().cache.enabled);
+}
+
+#[test]
+fn corrupted_config_falls_back_to_defaults_without_losing_lexicon_data() {
+    let tmp = tempfile::tempdir().expect("创建临时目录");
+    let dirs = StoreDirs::new(tmp.path());
+    dirs.ensure_all().unwrap();
+
+    // 先写入真实自定义词表和黑名单
+    let mut lex = UserLexiconStore::open(dirs.user_lexicon_path()).unwrap();
+    lex.upsert(UserLexiconEntry::new_term("表见代理").with_weight(2.5))
+        .unwrap();
+    let mut bl = BlacklistStore::open(dirs.blacklist_path()).unwrap();
+    bl.add("赠予", Some("赠与".into()), None).unwrap();
+
+    // 人为破坏 config.json
+    fs::write(dirs.config_path(), "{ corrupted json !!!").unwrap();
+
+    // 恢复入口应回落默认值并返回明确提示，同时保留词表与黑名单完整无损
+    let (recovered, warning) = ConfigStore::load_or_recover(dirs.config_path());
+    assert!(warning.is_some(), "损坏恢复应返回用户可见提示");
+    assert_eq!(recovered.get(), &AppConfig::default());
+
+    let lex_after = UserLexiconStore::open(dirs.user_lexicon_path()).unwrap();
+    assert_eq!(lex_after.entries().len(), 1);
+    assert_eq!(lex_after.entries()[0].term, "表见代理");
+
+    let bl_after = BlacklistStore::open(dirs.blacklist_path()).unwrap();
+    assert!(bl_after.is_blocked("赠予", "赠与"));
+}
+
+#[test]
+fn cache_cleanup_enforces_retention_days_size_count_and_clear_on_exit() {
+    let tmp = tempfile::tempdir().expect("创建临时目录");
+    let cache_dir = tmp.path().join("audio-cache");
+    validate_writable_dir(&cache_dir).expect("缓存目录应校验可写");
+    let store = AudioCacheStore::new(&cache_dir);
+
+    let now = SystemTime::now();
+
+    // 辅助函数：写入指定字节大小与修改时间的 WAV 文件
+    let write_sized_wav = |name: &str, bytes: usize, age_secs: u64| {
+        let path = cache_dir.join(name);
+        fs::write(&path, vec![0u8; bytes]).unwrap();
+        let mtime = now - Duration::from_secs(age_secs);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    };
+
+    // 1. 按保留天数清理（10 天前文件超 3 天上限被删，1 天前文件保留）
+    write_sized_wav("old-10d.wav", 4096, 10 * 86_400);
+    write_sized_wav("fresh-1d.wav", 4096, 86_400);
+    let age_cfg = CacheConfig {
+        enabled: true,
+        retention_days: Some(3),
+        max_size_mb: 200,
+        max_entries: 100,
+        ..CacheConfig::default()
+    };
+    let age_rep = store.enforce_retention(&age_cfg, now).unwrap();
+    assert_eq!(age_rep.removed_by_age, 1);
+    assert_eq!(store.list_entries().len(), 1);
+    assert_eq!(store.list_entries()[0].file_name, "fresh-1d.wav");
+
+    // 2. 按条数上限清理（3 条限留 2 条，最旧先删）
+    store.clear_all().unwrap();
+    write_sized_wav("c1.wav", 2048, 300);
+    write_sized_wav("c2.wav", 2048, 200);
+    write_sized_wav("c3.wav", 2048, 100);
+    let count_cfg = CacheConfig {
+        enabled: true,
+        retention_days: None,
+        max_size_mb: 200,
+        max_entries: 2,
+        ..CacheConfig::default()
+    };
+    let count_rep = store.enforce_retention(&count_cfg, now).unwrap();
+    assert_eq!(count_rep.removed_by_count, 1);
+    let kept: Vec<String> = store
+        .list_entries()
+        .into_iter()
+        .map(|e| e.file_name)
+        .collect();
+    assert_eq!(kept, vec!["c2.wav", "c3.wav"]);
+
+    // 3. 按总大小上限清理（3 个 600KB 文件总计 1.8MB，上限 1MB -> 删最旧两个剩 600KB）
+    store.clear_all().unwrap();
+    write_sized_wav("s1.wav", 600_000, 300);
+    write_sized_wav("s2.wav", 600_000, 200);
+    write_sized_wav("s3.wav", 600_000, 100);
+    let size_cfg = CacheConfig {
+        enabled: true,
+        retention_days: None,
+        max_size_mb: 1,
+        max_entries: 100,
+        ..CacheConfig::default()
+    };
+    let size_rep = store.enforce_retention(&size_cfg, now).unwrap();
+    assert_eq!(size_rep.removed_by_size, 2);
+    assert_eq!(store.usage().file_count, 1);
+    assert_eq!(store.list_entries()[0].file_name, "s3.wav");
+
+    // 4. 退出时清理规则（clear_on_exit=true 时清空，false 时保留）
+    let keep_exit_cfg = CacheConfig {
+        clear_on_exit: false,
+        ..CacheConfig::default()
+    };
+    assert_eq!(
+        store.clear_on_exit_if_enabled(&keep_exit_cfg).unwrap().total_removed(),
+        0
+    );
+    assert_eq!(store.usage().file_count, 1);
+
+    let clear_exit_cfg = CacheConfig {
+        clear_on_exit: true,
+        ..CacheConfig::default()
+    };
+    let exit_rep = store.clear_on_exit_if_enabled(&clear_exit_cfg).unwrap();
+    assert_eq!(exit_rep.removed_manual, 1);
+    assert_eq!(store.usage().file_count, 0);
+}
+
+#[test]
+fn lexicon_import_reports_line_level_errors_and_diag_export_redacts_paths() {
+    let tmp = tempfile::tempdir().expect("创建临时目录");
+    let mut lex = UserLexiconStore::open(tmp.path().join("lex.jsonl")).unwrap();
+
+    // TXT 缺标准词报错指明第 2 行
+    let bad_txt = "合法词条\n\t缺少标准词的别名\n";
+    let err = lex.import_txt(bad_txt, ImportMode::Merge).unwrap_err();
+    assert!(
+        err.to_string().contains("第 2 行"),
+        "TXT 导入错误应包含行号：{err}"
+    );
+
+    // JSON 语法错报错指明行与列
+    let bad_json = "{\n  \"version\": 1,\n  broken\n}";
+    let jerr = lex.import_json(bad_json, ImportMode::Merge).unwrap_err();
+    assert!(
+        jerr.to_string().contains("第 3 行"),
+        "JSON 导入错误应包含行号：{jerr}"
+    );
+
+    // 诊断日志按级别过滤并脱敏路径用户名
+    let log_path = tmp.path().join("logs/lexvox.log");
+    let logger = DiagnosticLogger::new(&log_path, LogLevel::Warn);
+    logger.log(LogLevel::Debug, "test", "不应被写入的调试日志");
+    logger.log(LogLevel::Warn, "test", "路径 /Users/alice/LexVox 警告");
+    let export_path = tmp.path().join("exported-diag.txt");
+    let written = logger
+        .export_redacted(&export_path, "App=0.1.0\n")
+        .expect("导出诊断日志");
+    assert_eq!(written, 1, "Debug 级别在 Warn 阈值下不应落盘");
+    let exported = fs::read_to_string(&export_path).unwrap();
+    assert!(exported.contains("App=0.1.0"));
+    assert!(!exported.contains("不应被写入"));
 }

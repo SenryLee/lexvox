@@ -353,19 +353,35 @@ impl UserLexiconStore {
         })
     }
 
-    /// 从 JSON 导入（兼容 `{ "version": 1, "entries": [...] }` 与裸数组 `[...]`）。
+    /// 从 JSON 导入（兼容 `{ "version": 1, "entries": [...] }` 与裸数组 `[...]`），失败返回行/条级错误。
     pub fn import_json(
         &mut self,
         json_text: &str,
         mode: ImportMode,
     ) -> Result<ImportReport, StoreError> {
-        let parsed: Vec<UserLexiconEntry> =
-            if let Ok(env) = serde_json::from_str::<JsonExportEnvelope>(json_text) {
-                env.entries
-            } else {
-                serde_json::from_str(json_text)
-                    .map_err(|source| StoreError::Json { path: None, source })?
-            };
+        let map_json_err = |source: serde_json::Error| {
+            StoreError::InvalidData(format!(
+                "JSON 第 {} 行第 {} 列格式错误：{}",
+                source.line(),
+                source.column(),
+                source
+            ))
+        };
+        let parsed: Vec<UserLexiconEntry> = if json_text.trim_start().starts_with('[') {
+            serde_json::from_str(json_text).map_err(map_json_err)?
+        } else {
+            serde_json::from_str::<JsonExportEnvelope>(json_text)
+                .map_err(map_json_err)?
+                .entries
+        };
+        for (idx, entry) in parsed.iter().enumerate() {
+            if entry.term.trim().is_empty() {
+                return Err(StoreError::InvalidData(format!(
+                    "JSON 第 {} 条词条缺少标准写法（term 为空）",
+                    idx + 1
+                )));
+            }
+        }
         self.apply_import(parsed, mode)
     }
 
@@ -386,23 +402,30 @@ impl UserLexiconStore {
     }
 
     /// 从 TXT 导入（忽略空行与 `#` 注释行；支持 `标准词` 或 `标准词\t别名1,别名2`）。
+    /// 格式异常的行（如仅有制表符与别名却缺少标准词、或超过 2 列）返回明确的行级错误。
     pub fn import_txt(
         &mut self,
         txt: &str,
         mode: ImportMode,
     ) -> Result<ImportReport, StoreError> {
         let mut incoming = Vec::new();
-        let mut skipped = 0usize;
-        for line in txt.lines() {
+        for (idx, line) in txt.lines().enumerate() {
+            let line_no = idx + 1;
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let mut parts = trimmed.splitn(2, '\t');
+            if line.split('\t').count() > 2 {
+                return Err(StoreError::InvalidData(format!(
+                    "第 {line_no} 行格式错误：包含多于一个 Tab 分隔符，应为「标准词」或「标准词<TAB>别名1,别名2」"
+                )));
+            }
+            let mut parts = line.splitn(2, '\t');
             let term = parts.next().unwrap_or("").trim();
             if term.is_empty() {
-                skipped += 1;
-                continue;
+                return Err(StoreError::InvalidData(format!(
+                    "第 {line_no} 行格式错误：标准词为空"
+                )));
             }
             let aliases: Vec<String> = parts
                 .next()
@@ -422,9 +445,7 @@ impl UserLexiconStore {
             };
             incoming.push(entry);
         }
-        let mut report = self.apply_import(incoming, mode)?;
-        report.skipped += skipped;
-        Ok(report)
+        self.apply_import(incoming, mode)
     }
 
     fn apply_import(
