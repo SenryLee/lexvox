@@ -3,3 +3,12 @@ name = "lexvox-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+lexvox-asr = { path = "../lexvox-asr" }
+lexvox-audio = { path = "../lexvox-audio" }
+lexvox-hotkey = { path = "../lexvox-hotkey" }
+lexvox-models = { path = "../lexvox-models" }
+
+[dev-dependencies]
+tempfile = "3"
