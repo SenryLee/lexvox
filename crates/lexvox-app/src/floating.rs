@@ -12,7 +12,7 @@ use eframe::egui::{self, CornerRadius, Margin, Sense, Stroke, Vec2, ViewportComm
 use lexvox_core::{PipelineSnapshot, PreviewDisplayMode};
 
 pub const FLOATING_SIZE: [f32; 2] = [264.0, 44.0];
-pub const FLOATING_EXPANDED_SIZE: [f32; 2] = [468.0, 152.0];
+pub const FLOATING_EXPANDED_SIZE: [f32; 2] = [468.0, 164.0];
 
 pub struct FloatingModel<'a> {
     pub state: VoiceState,
@@ -25,6 +25,7 @@ pub struct FloatingModel<'a> {
 pub struct FloatingOutput {
     pub open_settings: bool,
     pub cycle_preview_state: bool,
+    pub retry_injection: bool,
     pub desired_size: [f32; 2],
 }
 
@@ -36,6 +37,7 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
     let show_detail = model.state != VoiceState::Idle
         || !model.snapshot.preview_text.is_empty()
         || !model.snapshot.all_committed_text.is_empty()
+        || !model.snapshot.last_injected_text.is_empty()
         || model.snapshot.error_message.is_some();
 
     let desired_size = if show_detail {
@@ -47,6 +49,7 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
     let mut output = FloatingOutput {
         open_settings: false,
         cycle_preview_state: false,
+        retry_injection: false,
         desired_size,
     };
 
@@ -167,9 +170,16 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
                                 theme::tag_pill(
                                     ui,
                                     &format!(
-                                        "已定稿待上屏 · {} 句",
+                                        "待上屏 · {} 句",
                                         model.snapshot.pending_queue_len
                                     ),
+                                    theme::STATUS_WARN_FG,
+                                    theme::STATUS_WARN_BG,
+                                );
+                            } else if model.snapshot.injected_count > 0 {
+                                theme::tag_pill(
+                                    ui,
+                                    &format!("已上屏 · {} 句", model.snapshot.injected_count),
                                     theme::STATUS_GOOD_FG,
                                     theme::STATUS_GOOD_BG,
                                 );
@@ -177,6 +187,14 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
                         }
                         VoiceState::Error => {
                             ui.label(theme::text_medium("出错", 13.0, model.state.accent_color()));
+                            if model.snapshot.pending_queue_len > 0 {
+                                theme::tag_pill(
+                                    ui,
+                                    &format!("队列保留 {} 句", model.snapshot.pending_queue_len),
+                                    theme::STATUS_BAD_FG,
+                                    theme::STATUS_BAD_BG,
+                                );
+                            }
                         }
                     }
 
@@ -203,9 +221,9 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
                     });
                 });
 
-                // 底栏：区分「预览中」「已定稿待上屏」「出错」三种语义视觉区
+                // 底栏：区分「预览中」「已定稿待上屏」「已上屏完成」「出错」四种语义视觉区
                 if show_detail {
-                    render_detail_strip(ui, model);
+                    render_detail_strip(ui, model, &mut output);
                 }
             });
 
@@ -231,14 +249,19 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
     output
 }
 
-fn render_detail_strip(ui: &mut egui::Ui, model: &FloatingModel<'_>) {
+fn render_detail_strip(
+    ui: &mut egui::Ui,
+    model: &FloatingModel<'_>,
+    output: &mut FloatingOutput,
+) {
     let snap = model.snapshot;
 
     if model.state == VoiceState::Error {
         let msg = snap
             .error_message
             .as_deref()
-            .unwrap_or("发生未知错误，请打开设置检查模型与麦克风权限。");
+            .or(snap.last_injection_error.as_deref())
+            .unwrap_or("发生未知错误，请打开设置检查模型与麦克风/辅助功能权限。");
         egui::Frame::new()
             .fill(theme::STATUS_BAD_BG)
             .stroke(Stroke::new(1.0, theme::STATUS_BAD_FG.linear_multiply(0.35)))
@@ -246,14 +269,45 @@ fn render_detail_strip(ui: &mut egui::Ui, model: &FloatingModel<'_>) {
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    theme::tag_pill(ui, "错误", theme::STATUS_BAD_FG, theme::BG_MAIN);
-                    ui.label(theme::text_regular(
-                        truncate_tail(msg, 46),
-                        12.0,
-                        theme::STATUS_BAD_FG,
-                    ));
+                ui.horizontal(|ui| {
+                    theme::tag_pill(ui, "上屏/管线错误", theme::STATUS_BAD_FG, theme::BG_MAIN);
+                    if snap.pending_queue_len > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let retry_resp = ui.add(
+                                egui::Button::new(theme::text_medium(
+                                    "重试上屏",
+                                    11.0,
+                                    theme::BG_MAIN,
+                                ))
+                                .fill(theme::STATUS_BAD_FG)
+                                .corner_radius(CornerRadius::same(8)),
+                            );
+                            if retry_resp.clicked() {
+                                output.retry_injection = true;
+                            }
+                        });
+                    }
                 });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(theme::text_regular(
+                        truncate_tail(msg, 88),
+                        11.5,
+                        theme::STATUS_BAD_FG,
+                    ))
+                    .wrap(),
+                );
+                if !snap.all_committed_text.is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(theme::text_medium(
+                            format!("待重试：{}", truncate_tail(&snap.all_committed_text, 48)),
+                            12.0,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .wrap(),
+                    );
+                }
             });
         return;
     }
@@ -295,25 +349,32 @@ fn render_detail_strip(ui: &mut egui::Ui, model: &FloatingModel<'_>) {
                 });
         }
         PreviewDisplayMode::FinalizedPending => {
-            // 「已定稿待上屏」：绿底绿标 + 稳态正文 + 待上屏队列标注
+            // 「已定稿待上屏」：暖黄/绿标 + 稳态正文 + 待上屏队列标注
             egui::Frame::new()
-                .fill(theme::STATUS_GOOD_BG)
+                .fill(theme::STATUS_WARN_BG)
                 .stroke(Stroke::new(
                     1.0,
-                    theme::STATUS_GOOD_FG.linear_multiply(0.32),
+                    theme::STATUS_WARN_FG.linear_multiply(0.32),
                 ))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        theme::tag_pill(ui, "已定稿待上屏", theme::STATUS_GOOD_FG, theme::BG_MAIN);
+                        theme::tag_pill(ui, "已定稿待上屏", theme::STATUS_WARN_FG, theme::BG_MAIN);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(theme::text_regular(
-                                format!("队列 {} 句 · V3 接上屏", snap.pending_queue_len),
-                                11.0,
-                                theme::STATUS_GOOD_FG,
-                            ));
+                            let retry_resp = ui.add(
+                                egui::Button::new(theme::text_medium(
+                                    format!("重试 ({})", snap.pending_queue_len),
+                                    11.0,
+                                    theme::STATUS_WARN_FG,
+                                ))
+                                .fill(theme::BG_MAIN)
+                                .corner_radius(CornerRadius::same(8)),
+                            );
+                            if retry_resp.clicked() {
+                                output.retry_injection = true;
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -325,6 +386,39 @@ fn render_detail_strip(ui: &mut egui::Ui, model: &FloatingModel<'_>) {
                     ui.add(
                         egui::Label::new(theme::text_medium(
                             truncate_tail(text, 58),
+                            13.5,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .wrap(),
+                    );
+                });
+        }
+        PreviewDisplayMode::InjectedDone => {
+            // 「已上屏完成」：翠绿语义卡片 + 纠错润色后的最终定稿文本
+            egui::Frame::new()
+                .fill(theme::STATUS_GOOD_BG)
+                .stroke(Stroke::new(
+                    1.0,
+                    theme::STATUS_GOOD_FG.linear_multiply(0.32),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        theme::tag_pill(ui, "已纠错上屏", theme::STATUS_GOOD_FG, theme::BG_MAIN);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(theme::text_regular(
+                                format!("累计 {} 句 · 已上屏不回改", snap.injected_count),
+                                11.0,
+                                theme::STATUS_GOOD_FG,
+                            ));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(theme::text_medium(
+                            truncate_tail(&snap.last_injected_text, 58),
                             13.5,
                             theme::TEXT_PRIMARY,
                         ))

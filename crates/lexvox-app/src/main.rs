@@ -12,10 +12,16 @@ use lexvox_asr::{AsrEngine, AsrModel, LoadOptions, ModelFiles, TinyAsrEngine};
 use lexvox_audio::{AudioSource, CpalMicSource, WavFileSource, check_microphone_permission};
 use lexvox_core::{
     AudioSourceFactory, PipelineConfig, PipelineHandle, PipelinePhase, PipelineRuntime,
-    PipelineSnapshot, PreviewDisplayMode,
+    PipelineSnapshot, PreviewDisplayMode, RuntimeServices,
 };
 use lexvox_hotkey::{HotkeyController, TriggerConfig, TriggerKey};
+use lexvox_inject::{InjectionMode, PlatformInjector, TextInjector};
+use lexvox_lexicon::PostProcessor;
 use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
+use lexvox_store::{
+    AuditHistoryStore, BlacklistStore, ConfigStore, DEFAULT_HISTORY_LIMIT, StoreDirs,
+    UserLexiconStore,
+};
 use settings::{SettingsModel, Tab};
 use std::{
     env,
@@ -45,6 +51,9 @@ struct LaunchArgs {
     simulated_hotkey: bool,
     exit_after_done_ms: Option<u64>,
     pause_after_partial_ms: Option<u64>,
+    data_dir: Option<PathBuf>,
+    inject_mode: Option<InjectionMode>,
+    smoke_textbox: bool,
 }
 
 impl Default for LaunchArgs {
@@ -60,6 +69,9 @@ impl Default for LaunchArgs {
             simulated_hotkey: false,
             exit_after_done_ms: None,
             pause_after_partial_ms: None,
+            data_dir: None,
+            inject_mode: None,
+            smoke_textbox: false,
         }
     }
 }
@@ -117,6 +129,21 @@ fn parse_launch_args() -> LaunchArgs {
                     cfg.pause_after_partial_ms = Some(ms);
                 }
             }
+            "--data-dir" => {
+                if let Some(p) = args.next() {
+                    cfg.data_dir = Some(PathBuf::from(p));
+                }
+            }
+            "--inject-mode" => {
+                if let Some(v) = args.next() {
+                    cfg.inject_mode = match v.as_str() {
+                        "keystroke" => Some(InjectionMode::Keystroke),
+                        "clipboard" | "clipboard_paste" => Some(InjectionMode::ClipboardPaste),
+                        _ => None,
+                    };
+                }
+            }
+            "--smoke-textbox" => cfg.smoke_textbox = true,
             _ => {}
         }
     }
@@ -449,7 +476,7 @@ enum Event {
     Scanned(Vec<Row>),
     ModelLoaded { label: String, load_ms: u64 },
     ModelLoadFailed(String),
-    Pipeline(PipelineSnapshot),
+    Pipeline(Box<PipelineSnapshot>),
 }
 
 struct Shell {
@@ -481,6 +508,7 @@ struct Shell {
     logged_first_partial: bool,
     logged_done: bool,
     done_at: Option<Instant>,
+    smoke_textbox_content: String,
 }
 
 impl Shell {
@@ -545,18 +573,65 @@ impl Shell {
         };
         let hotkey_status_text = hotkey.status().summary();
 
+        // 加载本地存储（配置、自定义词表、黑名单、审计四文本历史）与内置 23,762 词法律后处理引擎
+        let store_dirs = if let Some(custom) = &launch.data_dir {
+            StoreDirs::new(custom)
+        } else {
+            StoreDirs::platform()?
+        };
+        let _ = store_dirs.ensure_all();
+        let mut app_cfg = ConfigStore::load_or_default(store_dirs.config_path())
+            .map(|c| c.get().clone())
+            .unwrap_or_default();
+        if let Some(mode_override) = launch.inject_mode {
+            app_cfg.injection.mode = mode_override;
+        }
+        let user_entries = UserLexiconStore::open(store_dirs.user_lexicon_path())
+            .map(|s| s.entries().to_vec())
+            .unwrap_or_default();
+        let blacklist = BlacklistStore::open(store_dirs.blacklist_path())
+            .map(|s| s.entries().to_vec())
+            .unwrap_or_default();
+        let audit_store = AuditHistoryStore::open(
+            store_dirs.audit_history_path(),
+            DEFAULT_HISTORY_LIMIT,
+        )
+        .ok();
+        let post_processor = Arc::new(PostProcessor::with_builtin(
+            user_entries,
+            blacklist,
+            app_cfg.lexicon.clone(),
+        ));
+        let injector: Arc<dyn TextInjector> = Arc::new(PlatformInjector::new());
+        let perm_summary = injector.check_permission().summary();
+
         let pipeline_cfg = PipelineConfig {
             low_cpu: launch.low_cpu,
             ..PipelineConfig::default()
         };
+        let services = RuntimeServices {
+            post_processor: Some(post_processor),
+            injector: Some(injector),
+            injection_config: app_cfg.injection.clone(),
+            audit_store,
+        };
+        if launch.auto_trigger {
+            eprintln!(
+                "[LEXVOX-SMOKE] data_dir=\"{}\" inject_mode={:?} inject_permission=\"{}\"",
+                store_dirs.root.display(),
+                app_cfg.injection.mode,
+                perm_summary
+            );
+        }
         let pipe_notify = notify.clone();
-        let pipeline = PipelineRuntime::spawn(
+        let pipeline = PipelineRuntime::spawn_with_services(
             Arc::clone(&model_slot),
             source_factory,
             hotkey,
             TriggerConfig::default(),
             pipeline_cfg,
-            move |snap| pipe_notify(Event::Pipeline(snap)),
+            services,
+            move |snap| pipe_notify(Event::Pipeline(Box::new(snap))),
         )?;
 
         // 模型目录后台轮询线程（spec §4.5.2）：首轮立即全量校验已有模型以保冷启动速度，后续增量轮询保留 1 秒稳定等待。
@@ -618,6 +693,7 @@ impl Shell {
             logged_first_partial: false,
             logged_done: false,
             done_at: None,
+            smoke_textbox_content: String::new(),
         })
     }
 
@@ -844,6 +920,7 @@ impl eframe::App for Shell {
                     self.message = msg;
                 }
                 Event::Pipeline(snap) => {
+                    let snap = *snap;
                     if self.launch.auto_trigger {
                         if !self.logged_first_partial
                             && snap.display_mode == PreviewDisplayMode::StreamingPreview
@@ -866,15 +943,29 @@ impl eframe::App for Shell {
                             self.logged_done = true;
                             self.done_at = Some(Instant::now());
                             eprintln!(
-                                "[LEXVOX-SMOKE] finished phase={:?} partial_updates={} queue_len={} first_wall_ms={:.1} first_audio_ms={:.0} final_text=\"{}\" error={:?}",
+                                "[LEXVOX-SMOKE] finished phase={:?} partial_updates={} queue_len={} injected_count={} bias_phrases={} first_wall_ms={:.1} first_audio_ms={:.0} final_pending=\"{}\" last_injected=\"{}\" error={:?}",
                                 snap.phase,
                                 snap.partial_updates,
                                 snap.pending_queue_len,
+                                snap.injected_count,
+                                snap.active_bias_phrase_count,
                                 snap.first_partial_wall_ms.unwrap_or(-1.0),
                                 snap.first_partial_audio_ms.unwrap_or(-1.0),
                                 snap.all_committed_text,
+                                snap.last_injected_text,
                                 snap.error_message
                             );
+                            if let Some(audit) = &snap.latest_audit {
+                                eprintln!(
+                                    "[LEXVOX-SMOKE] audit raw=\"{}\" corrected=\"{}\" polished=\"{}\" injected=\"{}\" succeeded={} edits={}",
+                                    audit.raw_commit,
+                                    audit.after_correction,
+                                    audit.after_polish,
+                                    audit.injected_text,
+                                    audit.injection_succeeded,
+                                    audit.edits.len()
+                                );
+                            }
                         }
                     }
                     if matches!(
@@ -927,8 +1018,36 @@ impl eframe::App for Shell {
             )));
         }
         open |= floating_out.open_settings;
+        if floating_out.retry_injection {
+            self.pipeline.retry_pending_injection();
+        }
         if floating_out.cycle_preview_state {
             self.cycle_voice_state();
+        }
+
+        if self.launch.smoke_textbox {
+            let smoke_id = egui::ViewportId::from_hash_of("smoke-textbox");
+            let viewport = ViewportBuilder::default()
+                .with_title("LexVox 上屏验证文本框")
+                .with_position([580.0, 100.0])
+                .with_inner_size([520.0, 220.0]);
+            ctx.show_viewport_immediate(smoke_id, viewport, |ctx, _| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label(theme::text_medium(
+                        "上屏验证目标文本框（接收真实键盘注入或粘贴文本）",
+                        13.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.add_space(6.0);
+                    let resp = ui.add_sized(
+                        ui.available_size(),
+                        egui::TextEdit::multiline(&mut self.smoke_textbox_content),
+                    );
+                    if !resp.has_focus() {
+                        resp.request_focus();
+                    }
+                });
+            });
         }
 
         if open {
