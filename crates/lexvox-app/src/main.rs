@@ -8,9 +8,17 @@ mod voice_icon;
 
 use assets::BrandTextures;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, ViewportBuilder, ViewportCommand};
-use lexvox_models::{ModelDirs, Row, Scanner, Status};
+use lexvox_asr::{AsrEngine, AsrModel, LoadOptions, ModelFiles, TinyAsrEngine};
+use lexvox_audio::{AudioSource, CpalMicSource, WavFileSource, check_microphone_permission};
+use lexvox_core::{
+    AudioSourceFactory, PipelineConfig, PipelineHandle, PipelinePhase, PipelineRuntime,
+    PipelineSnapshot, PreviewDisplayMode,
+};
+use lexvox_hotkey::{HotkeyController, TriggerConfig, TriggerKey};
+use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
 use settings::{SettingsModel, Tab};
 use std::{
+    env,
     error::Error,
     fs, io,
     path::{Path, PathBuf},
@@ -25,7 +33,98 @@ use tray_icon::{
 };
 use voice_icon::{VoiceAnimConfig, VoiceState};
 
+#[derive(Clone, Debug)]
+struct LaunchArgs {
+    audio_file: Option<PathBuf>,
+    paced: bool,
+    trailing_silence_ms: u64,
+    auto_trigger: bool,
+    no_settings: bool,
+    low_cpu: bool,
+    threads: usize,
+    simulated_hotkey: bool,
+    exit_after_done_ms: Option<u64>,
+    pause_after_partial_ms: Option<u64>,
+}
+
+impl Default for LaunchArgs {
+    fn default() -> Self {
+        Self {
+            audio_file: None,
+            paced: true,
+            trailing_silence_ms: 1_200,
+            auto_trigger: false,
+            no_settings: false,
+            low_cpu: true,
+            threads: default_asr_threads(),
+            simulated_hotkey: false,
+            exit_after_done_ms: None,
+            pause_after_partial_ms: None,
+        }
+    }
+}
+
+fn default_asr_threads() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(4)
+}
+
+fn parse_launch_args() -> LaunchArgs {
+    let mut cfg = LaunchArgs::default();
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--audio-file" => {
+                if let Some(p) = args.next() {
+                    cfg.audio_file = Some(PathBuf::from(p));
+                }
+            }
+            "--unpaced" => cfg.paced = false,
+            "--trailing-silence-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse()
+                {
+                    cfg.trailing_silence_ms = ms;
+                }
+            }
+            "--auto-trigger" => cfg.auto_trigger = true,
+            "--no-settings" => cfg.no_settings = true,
+            "--low-cpu" => {
+                if let Some(v) = args.next() {
+                    cfg.low_cpu = matches!(v.as_str(), "1" | "true" | "yes");
+                }
+            }
+            "--threads" => {
+                if let Some(v) = args.next()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    cfg.threads = n.max(1);
+                }
+            }
+            "--simulated-hotkey" => cfg.simulated_hotkey = true,
+            "--exit-after-done-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse()
+                {
+                    cfg.exit_after_done_ms = Some(ms);
+                }
+            }
+            "--pause-after-partial-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse()
+                {
+                    cfg.pause_after_partial_ms = Some(ms);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
 fn main() -> eframe::Result {
+    let launch = parse_launch_args();
     let viewport = ViewportBuilder::default()
         .with_icon(assets::app_window_icon())
         .with_inner_size(floating::FLOATING_SIZE)
@@ -40,7 +139,7 @@ fn main() -> eframe::Result {
             viewport,
             ..Default::default()
         },
-        Box::new(|cc| Ok(Box::new(Shell::new(&cc.egui_ctx)?))),
+        Box::new(move |cc| Ok(Box::new(Shell::new(&cc.egui_ctx, launch)?))),
     )
 }
 
@@ -283,7 +382,6 @@ fn configure_fonts(ctx: &egui::Context) -> io::Result<()> {
         .font_data
         .insert("sys_semibold".into(), Arc::new(semibold));
 
-    // 系统字体前置，保证中英文与全角标点字重、基线、抗锯齿统一，不再出现西文细、中文粗的割裂感。
     fonts
         .families
         .entry(FontFamily::Proportional)
@@ -341,7 +439,6 @@ fn open_folder(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // Explorer 可能复用现有进程或持续运行，不在 UI 线程等待它退出。
         Command::new("explorer.exe").arg(path).spawn()?;
     }
     Ok(())
@@ -350,26 +447,44 @@ fn open_folder(path: &Path) -> io::Result<()> {
 enum Event {
     Menu(MenuEvent),
     Scanned(Vec<Row>),
+    ModelLoaded { label: String, load_ms: u64 },
+    ModelLoadFailed(String),
+    Pipeline(PipelineSnapshot),
 }
 
 struct Shell {
     _tray: TrayIcon,
+    launch: LaunchArgs,
     dirs: ModelDirs,
+    model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>>,
+    pipeline: PipelineHandle,
     events: mpsc::Receiver<Event>,
+    event_tx: mpsc::Sender<Event>,
     rescan: mpsc::SyncSender<()>,
     rows: Vec<Row>,
     settings_open: bool,
     tab: Tab,
     scanning: bool,
+    model_loading: bool,
+    active_model_label: String,
+    hotkey_status_text: String,
+    audio_status_text: String,
     message: String,
     textures: BrandTextures,
     voice_state: VoiceState,
+    demo_state: Option<VoiceState>,
     anim: VoiceAnimConfig,
+    snapshot: PipelineSnapshot,
+    current_floating_size: [f32; 2],
     started_at: Instant,
+    auto_triggered: bool,
+    logged_first_partial: bool,
+    logged_done: bool,
+    done_at: Option<Instant>,
 }
 
 impl Shell {
-    fn new(ctx: &egui::Context) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    fn new(ctx: &egui::Context, launch: LaunchArgs) -> Result<Self, Box<dyn Error + Send + Sync>> {
         configure_fonts(ctx)?;
         theme::apply_settings_theme(ctx);
         let textures = BrandTextures::load(ctx);
@@ -379,24 +494,78 @@ impl Shell {
             .err()
             .map(|err| format!("无法创建模型目录，请检查权限。{err}"))
             .unwrap_or_default();
+
         let (tx, events) = mpsc::channel();
         let (rescan, requests) = mpsc::sync_channel(1);
         let notify = {
             let ctx = ctx.clone();
+            let tx = tx.clone();
             move |event| {
                 let _ = tx.send(event);
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         };
+
         let menu_notify = notify.clone();
         MenuEvent::set_event_handler(Some(move |event| menu_notify(Event::Menu(event))));
 
-        // §4.5.2 的轮询路径。只在稳定期内提前复查；原生监听待双平台验证。
+        let model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>> = Arc::new(ModelSlot::new());
+
+        // 音频源工厂：默认接入 cpal 系统麦克风，传入 `--audio-file` 时切换为文件音频源。
+        let (audio_status_text, source_factory): (String, AudioSourceFactory) =
+            if let Some(wav_path) = launch.audio_file.clone() {
+                let paced = launch.paced;
+                let trailing = launch.trailing_silence_ms;
+                let desc = format!("文件音频源：{}（paced={}）", wav_path.display(), paced);
+                let factory: AudioSourceFactory = Box::new(move || {
+                    Box::new(
+                        WavFileSource::new(&wav_path)
+                            .with_paced(paced)
+                            .with_trim_leading_silence(true)
+                            .with_trailing_silence_ms(trailing),
+                    )
+                });
+                (desc, factory)
+            } else {
+                let perm = check_microphone_permission();
+                let mic = CpalMicSource::system_default();
+                let desc = format!("{} · 权限：{}", mic.device_name(), perm.label());
+                let factory: AudioSourceFactory =
+                    Box::new(|| Box::new(CpalMicSource::system_default()));
+                (desc, factory)
+            };
+
+        let hotkey = if launch.simulated_hotkey || launch.auto_trigger {
+            HotkeyController::simulated_only(TriggerKey::platform_default(), "自动化模拟触发模式")
+        } else {
+            HotkeyController::start(
+                TriggerKey::platform_default(),
+                TriggerKey::platform_fallback(),
+            )
+        };
+        let hotkey_status_text = hotkey.status().summary();
+
+        let pipeline_cfg = PipelineConfig {
+            low_cpu: launch.low_cpu,
+            ..PipelineConfig::default()
+        };
+        let pipe_notify = notify.clone();
+        let pipeline = PipelineRuntime::spawn(
+            Arc::clone(&model_slot),
+            source_factory,
+            hotkey,
+            TriggerConfig::default(),
+            pipeline_cfg,
+            move |snap| pipe_notify(Event::Pipeline(snap)),
+        )?;
+
+        // 模型目录后台轮询线程（spec §4.5.2）：首轮立即全量校验已有模型以保冷启动速度，后续增量轮询保留 1 秒稳定等待。
         let mut scanner = Scanner::new(dirs.clone());
+        let scan_notify = notify.clone();
         thread::Builder::new()
             .name("model-scan".into())
             .spawn(move || {
-                let mut manual = false;
+                let mut manual = true;
                 loop {
                     let rows = if manual {
                         scanner.rescan()
@@ -404,7 +573,7 @@ impl Shell {
                         scanner.poll(Instant::now())
                     };
                     let waiting = rows.iter().any(|row| row.status == Status::Waiting);
-                    notify(Event::Scanned(rows));
+                    scan_notify(Event::Scanned(rows));
                     manual = match requests.recv_timeout(Duration::from_secs(if waiting {
                         1
                     } else {
@@ -416,29 +585,156 @@ impl Shell {
                     };
                 }
             })?;
+
+        let snapshot = pipeline.snapshot();
+        let settings_open = !launch.no_settings;
+
         Ok(Self {
             _tray: tray()?,
+            launch,
             dirs,
+            model_slot,
+            pipeline,
             events,
+            event_tx: tx,
             rescan,
             rows: vec![],
-            settings_open: true,
-            tab: Tab::Models,
+            settings_open,
+            tab: Tab::Listen,
             scanning: true,
+            model_loading: false,
+            active_model_label: String::new(),
+            hotkey_status_text,
+            audio_status_text,
             message,
             textures,
             voice_state: VoiceState::Idle,
+            demo_state: None,
             anim: VoiceAnimConfig::default(),
+            snapshot,
+            current_floating_size: floating::FLOATING_SIZE,
             started_at: Instant::now(),
+            auto_triggered: false,
+            logged_first_partial: false,
+            logged_done: false,
+            done_at: None,
         })
     }
 
+    fn maybe_autoload_model(&mut self, ctx: &egui::Context) {
+        if self.model_loading || self.model_slot.current().is_some() {
+            return;
+        }
+        let chosen: Option<Package> = self
+            .rows
+            .iter()
+            .filter_map(|row| match &row.status {
+                Status::Ready(pkg) => Some(pkg),
+                _ => None,
+            })
+            .find(|pkg| pkg.id == "tinyasr-zh")
+            .or_else(|| {
+                self.rows.iter().find_map(|row| match &row.status {
+                    Status::Ready(pkg) => Some(pkg),
+                    _ => None,
+                })
+            })
+            .cloned();
+
+        let Some(pkg) = chosen else {
+            let still_waiting = self.rows.iter().any(|r| r.status == Status::Waiting);
+            // 若首次扫描结束且无等待中模型、启用了 auto-trigger，触发一次以验证无模型错误态
+            if !self.scanning && !still_waiting && self.launch.auto_trigger && !self.auto_triggered
+            {
+                self.auto_triggered = true;
+                self.pipeline.simulator().tap();
+            }
+            return;
+        };
+
+        self.model_loading = true;
+        let threads = self.launch.threads;
+        let label = format!("{} ({})", pkg.display_name, pkg.default_lang);
+        let load_started = Instant::now();
+        let tx = self.event_tx.clone();
+        let ctx_bg = ctx.clone();
+
+        match self.model_slot.switch(
+            &pkg,
+            move |p| {
+                let files = ModelFiles::from_paths(&p.files).ok()?;
+                let loaded = TinyAsrEngine::new()
+                    .load(
+                        &files,
+                        &LoadOptions {
+                            threads: Some(threads),
+                        },
+                    )
+                    .ok()?;
+                let arc: Arc<dyn AsrModel> = Arc::from(loaded);
+                Some(arc)
+            },
+            |model, lang, silence| {
+                let Ok(mut session) = model.create_session(lang, Default::default()) else {
+                    return false;
+                };
+                let _ = session.push(silence);
+                let _ = session.finish();
+                true
+            },
+        ) {
+            Ok(handle) => {
+                thread::Builder::new()
+                    .name("model-load-wait".into())
+                    .spawn(move || {
+                        let ev = match handle.join() {
+                            Ok(Ok(())) => Event::ModelLoaded {
+                                label,
+                                load_ms: load_started.elapsed().as_millis() as u64,
+                            },
+                            Ok(Err(reason)) => {
+                                let (code, msg) = reason.description();
+                                Event::ModelLoadFailed(format!("{code}: {msg}"))
+                            }
+                            Err(_) => Event::ModelLoadFailed("模型加载线程异常退出".into()),
+                        };
+                        let _ = tx.send(ev);
+                        ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
+                    })
+                    .ok();
+            }
+            Err(reason) => {
+                self.model_loading = false;
+                let (code, msg) = reason.description();
+                self.message = format!("无法启动模型加载：{code} {msg}");
+            }
+        }
+    }
+
     fn cycle_voice_state(&mut self) {
+        if self.snapshot.phase != PipelinePhase::Idle {
+            return;
+        }
+        let current = self.demo_state.unwrap_or(self.voice_state);
         let idx = VoiceState::ALL
             .iter()
-            .position(|&s| s == self.voice_state)
+            .position(|&s| s == current)
             .unwrap_or(0);
-        self.voice_state = VoiceState::ALL[(idx + 1) % VoiceState::ALL.len()];
+        let next = VoiceState::ALL[(idx + 1) % VoiceState::ALL.len()];
+        self.demo_state = if next == VoiceState::Idle {
+            None
+        } else {
+            Some(next)
+        };
+        self.voice_state = next;
+    }
+
+    fn effective_voice_state(&self) -> VoiceState {
+        if self.snapshot.phase != PipelinePhase::Idle {
+            VoiceState::from(self.snapshot.phase)
+        } else {
+            self.demo_state.unwrap_or(VoiceState::Idle)
+        }
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -449,6 +745,10 @@ impl Shell {
         let prev_state = self.voice_state;
         let prev_anim = self.anim;
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        let live_active = matches!(
+            self.snapshot.phase,
+            PipelinePhase::Listening | PipelinePhase::Processing
+        );
         let actions = settings::show(
             ctx,
             &mut SettingsModel {
@@ -461,9 +761,22 @@ impl Shell {
                 voice_state: &mut self.voice_state,
                 anim: &mut self.anim,
                 elapsed_secs,
+                active_model_label: &self.active_model_label,
+                hotkey_status_text: &self.hotkey_status_text,
+                audio_status_text: &self.audio_status_text,
+                pending_queue_len: self.snapshot.pending_queue_len,
+                live_pipeline_active: live_active,
             },
         );
-        if self.voice_state != prev_state || self.anim != prev_anim {
+        if self.voice_state != prev_state {
+            self.demo_state = if self.voice_state == VoiceState::Idle {
+                None
+            } else {
+                Some(self.voice_state)
+            };
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if self.anim != prev_anim {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         if actions.open_folder {
@@ -481,6 +794,13 @@ impl Shell {
                 Err(_) => self.message = "无法启动扫描，请重启应用。".into(),
             }
         }
+        if actions.simulate_trigger_tap {
+            self.demo_state = None;
+            self.pipeline.simulator().tap();
+        }
+        if actions.clear_pending_queue {
+            self.pipeline.clear_pending_queue();
+        }
     }
 }
 
@@ -492,6 +812,8 @@ impl eframe::App for Shell {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let settings_id = egui::ViewportId::from_hash_of("settings");
         let mut open = false;
+        let mut should_autoload = false;
+
         for event in self.events.try_iter() {
             match event {
                 Event::Menu(event) if event.id == "quit" => {
@@ -502,12 +824,108 @@ impl eframe::App for Shell {
                 Event::Scanned(rows) => {
                     self.rows = rows;
                     self.scanning = false;
+                    should_autoload = true;
+                }
+                Event::ModelLoaded { label, load_ms } => {
+                    trim_process_heap();
+                    self.model_loading = false;
+                    self.active_model_label = label.clone();
+                    if self.launch.auto_trigger && !self.auto_triggered {
+                        eprintln!(
+                            "[LEXVOX-SMOKE] model_loaded=\"{label}\" load_ms={load_ms} threads={} low_cpu={}",
+                            self.launch.threads, self.launch.low_cpu
+                        );
+                        self.auto_triggered = true;
+                        self.pipeline.simulator().tap();
+                    }
+                }
+                Event::ModelLoadFailed(msg) => {
+                    self.model_loading = false;
+                    self.message = msg;
+                }
+                Event::Pipeline(snap) => {
+                    if self.launch.auto_trigger {
+                        if !self.logged_first_partial
+                            && snap.display_mode == PreviewDisplayMode::StreamingPreview
+                            && !snap.preview_text.is_empty()
+                        {
+                            self.logged_first_partial = true;
+                            eprintln!(
+                                "[LEXVOX-SMOKE] first_partial wall_ms={:.1} audio_ms={:.0} text=\"{}\"",
+                                snap.first_partial_wall_ms.unwrap_or(-1.0),
+                                snap.first_partial_audio_ms.unwrap_or(-1.0),
+                                snap.preview_text
+                            );
+                            if let Some(pause_ms) = self.launch.pause_after_partial_ms {
+                                thread::sleep(Duration::from_millis(pause_ms));
+                            }
+                        }
+                        if !self.logged_done
+                            && matches!(snap.phase, PipelinePhase::Done | PipelinePhase::Error)
+                        {
+                            self.logged_done = true;
+                            self.done_at = Some(Instant::now());
+                            eprintln!(
+                                "[LEXVOX-SMOKE] finished phase={:?} partial_updates={} queue_len={} first_wall_ms={:.1} first_audio_ms={:.0} final_text=\"{}\" error={:?}",
+                                snap.phase,
+                                snap.partial_updates,
+                                snap.pending_queue_len,
+                                snap.first_partial_wall_ms.unwrap_or(-1.0),
+                                snap.first_partial_audio_ms.unwrap_or(-1.0),
+                                snap.all_committed_text,
+                                snap.error_message
+                            );
+                        }
+                    }
+                    if matches!(
+                        snap.phase,
+                        PipelinePhase::Done | PipelinePhase::Idle | PipelinePhase::Error
+                    ) {
+                        trim_process_heap();
+                    }
+                    self.demo_state = None;
+                    self.voice_state = VoiceState::from(snap.phase);
+                    self.snapshot = snap;
                 }
             }
         }
 
+        if should_autoload {
+            self.maybe_autoload_model(ctx);
+        }
+
+        if let (Some(done_at), Some(exit_ms)) = (self.done_at, self.launch.exit_after_done_ms)
+            && done_at.elapsed() >= Duration::from_millis(exit_ms)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
-        let floating_out = floating::show(ctx, self.voice_state, self.anim, elapsed_secs);
+        let state = self.effective_voice_state();
+        let live_audio_level = if self.snapshot.phase == PipelinePhase::Listening {
+            Some(self.snapshot.audio_level)
+        } else {
+            None
+        };
+
+        let floating_out = floating::show(
+            ctx,
+            &floating::FloatingModel {
+                state,
+                anim: self.anim,
+                elapsed_secs,
+                snapshot: &self.snapshot,
+                live_audio_level,
+            },
+        );
+        if floating_out.desired_size != self.current_floating_size {
+            self.current_floating_size = floating_out.desired_size;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                floating_out.desired_size[0],
+                floating_out.desired_size[1],
+            )));
+        }
         open |= floating_out.open_settings;
         if floating_out.cycle_preview_state {
             self.cycle_voice_state();
@@ -525,6 +943,19 @@ impl eframe::App for Shell {
                 .with_inner_size(settings::SETTINGS_SIZE)
                 .with_min_inner_size(settings::SETTINGS_MIN_SIZE);
             ctx.show_viewport_immediate(settings_id, viewport, |ctx, _| self.show_settings(ctx));
+        }
+    }
+}
+
+/// 模型加载或句段定稿后通知系统分配器归还已释放的瞬态推理缓冲页，控制稳态 RSS（spec §13）。
+fn trim_process_heap() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
 }

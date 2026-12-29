@@ -1,8 +1,10 @@
 //! 五态语音状态图标与声波动画（规格来源：assets/design/voice-icon/SPEC.md）。
-//! 聆听态为参数化帧率即时绘制动画；待机、识别中、已完成、出错为静态态切换，不空转刷新。
+//! 聆听态为参数化帧率即时绘制动画，接入音频后按平滑电平调制柱高（静音收为短柱）；
+//! 待机、识别中、已完成、出错为静态态切换，不空转刷新。
 
 use crate::theme;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
+use lexvox_core::PipelinePhase;
 use std::time::Duration;
 
 const GRID: f32 = 24.0;
@@ -16,6 +18,18 @@ pub enum VoiceState {
     Processing,
     Done,
     Error,
+}
+
+impl From<PipelinePhase> for VoiceState {
+    fn from(value: PipelinePhase) -> Self {
+        match value {
+            PipelinePhase::Idle => Self::Idle,
+            PipelinePhase::Listening => Self::Listening,
+            PipelinePhase::Processing => Self::Processing,
+            PipelinePhase::Done => Self::Done,
+            PipelinePhase::Error => Self::Error,
+        }
+    }
 }
 
 impl VoiceState {
@@ -85,24 +99,58 @@ impl VoiceAnimConfig {
     }
 
     /// 返回五根声柱高度（24 格母版高度范围 2..=6）。
+    #[cfg(test)]
     pub fn listening_bar_heights(self, elapsed_secs: f64) -> [u8; 5] {
+        self.listening_bar_heights_with_level(elapsed_secs, None)
+    }
+
+    /// 带实时音频平滑电平调制的声柱高度（`Some(0.0)` 静音收为短柱 2；`None` 走纯演示序列）。
+    pub fn listening_bar_heights_with_level(
+        self,
+        elapsed_secs: f64,
+        audio_level: Option<f32>,
+    ) -> [u8; 5] {
         let frame = self.listening_frame(elapsed_secs);
         let mut out = [0u8; 5];
         for (idx, offset) in (-2isize..=2).enumerate() {
             let seq_idx = ((frame as isize + 2 * offset).rem_euclid(12)) as usize;
-            out[idx] = WAVE_SEQ[seq_idx] + 1;
+            let raw = WAVE_SEQ[seq_idx];
+            out[idx] = match audio_level {
+                None => raw + 1,
+                Some(lv) => {
+                    let clamped = lv.clamp(0.0, 1.0);
+                    if clamped <= 0.02 {
+                        2
+                    } else {
+                        let scaled = (f32::from(raw) * (0.28 + 0.72 * clamped)).round() as u8;
+                        (scaled + 1).clamp(2, 6)
+                    }
+                }
+            };
         }
         out
     }
 }
 
-/// 按 24 格母版在给定逻辑矩形内绘制五态法槌图标，左上角对齐物理像素网格。
+/// 按 24 格母版在给定逻辑矩形内绘制五态法槌图标（无电平调制版本）。
 pub fn paint_voice_icon(
     painter: &egui::Painter,
     rect: Rect,
     state: VoiceState,
     anim: VoiceAnimConfig,
     elapsed_secs: f64,
+) {
+    paint_voice_icon_with_level(painter, rect, state, anim, elapsed_secs, None);
+}
+
+/// 按 24 格母版在给定逻辑矩形内绘制五态法槌图标，左上角对齐物理像素网格。
+pub fn paint_voice_icon_with_level(
+    painter: &egui::Painter,
+    rect: Rect,
+    state: VoiceState,
+    anim: VoiceAnimConfig,
+    elapsed_secs: f64,
+    audio_level: Option<f32>,
 ) {
     let ppp = painter.ctx().pixels_per_point();
     let origin = Pos2::new(
@@ -160,7 +208,7 @@ pub fn paint_voice_icon(
             dot(mid - 2, base_y, 4, 1, theme::BRAND_DARK_WINE);
         }
         VoiceState::Listening => {
-            let heights = anim.listening_bar_heights(elapsed_secs);
+            let heights = anim.listening_bar_heights_with_level(elapsed_secs, audio_level);
             for (idx, a) in (-2..=2).enumerate() {
                 let h = heights[idx] as i32;
                 let x = mid + 2 * a - i32::from(a <= 0);
@@ -170,7 +218,6 @@ pub fn paint_voice_icon(
             }
         }
         VoiceState::Processing => {
-            // 静态识别态：三个 2×2 光点，中间点抬高并点亮
             dot(mid - 4, base_y, 2, 2, theme::VOICE_DOT_INACTIVE);
             dot(mid - 1, base_y - 1, 2, 2, theme::BRAND_RED);
             dot(mid + 2, base_y, 2, 2, theme::VOICE_DOT_INACTIVE);
@@ -199,13 +246,14 @@ pub fn paint_voice_icon(
     }
 }
 
-/// 悬浮窗聆听态横向声波条动画（egui 即时绘制，帧率参数化）。
-pub fn paint_wave_strip(
+/// 悬浮窗聆听态横向声波条动画（支持实时平滑电平调制，静音收为短柱）。
+pub fn paint_wave_strip_with_level(
     painter: &egui::Painter,
     rect: Rect,
     anim: VoiceAnimConfig,
     elapsed_secs: f64,
     bar_count: usize,
+    audio_level: Option<f32>,
 ) {
     if bar_count == 0 || rect.width() <= 4.0 || rect.height() <= 4.0 {
         return;
@@ -219,7 +267,18 @@ pub fn paint_wave_strip(
     let max_h = (rect.height() - 4.0).max(4.0);
 
     for i in 0..bar_count {
-        let level = WAVE_SEQ[(frame + i * 2) % WAVE_SEQ.len()] as f32 / 5.0;
+        let base_level = WAVE_SEQ[(frame + i * 2) % WAVE_SEQ.len()] as f32 / 5.0;
+        let level = match audio_level {
+            None => base_level,
+            Some(lv) => {
+                let c = lv.clamp(0.0, 1.0);
+                if c <= 0.02 {
+                    0.08
+                } else {
+                    base_level * (0.22 + 0.78 * c)
+                }
+            }
+        };
         let h = (4.0 + level * (max_h - 4.0)).round();
         let x = start_x + i as f32 * (bar_w + gap);
         let bar_rect = Rect::from_min_size(Pos2::new(x, center_y - h * 0.5), Vec2::new(bar_w, h));
@@ -254,7 +313,6 @@ mod tests {
             fps: 6,
             period_secs: 2.0,
         };
-        // 0.5s 在 6 FPS 下为第 3 采样点，占 2.0s 周期的 1/4 -> 逻辑帧 3
         assert_eq!(slow.listening_frame(0.5), 3);
     }
 
@@ -265,5 +323,10 @@ mod tests {
             let heights = cfg.listening_bar_heights(step as f64 / 12.0);
             assert!(heights.iter().all(|&h| (2..=6).contains(&h)));
         }
+        // 静音电平应收敛为短柱（2 格）
+        assert_eq!(
+            cfg.listening_bar_heights_with_level(0.25, Some(0.0)),
+            [2, 2, 2, 2, 2]
+        );
     }
 }

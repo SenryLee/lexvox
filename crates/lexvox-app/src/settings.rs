@@ -77,17 +77,26 @@ pub struct SettingsModel<'a> {
     pub voice_state: &'a mut VoiceState,
     pub anim: &'a mut VoiceAnimConfig,
     pub elapsed_secs: f64,
+    pub active_model_label: &'a str,
+    pub hotkey_status_text: &'a str,
+    pub audio_status_text: &'a str,
+    pub pending_queue_len: usize,
+    pub live_pipeline_active: bool,
 }
 
 pub struct SettingsActions {
     pub open_folder: bool,
     pub rescan: bool,
+    pub simulate_trigger_tap: bool,
+    pub clear_pending_queue: bool,
 }
 
 pub fn show(ctx: &egui::Context, model: &mut SettingsModel<'_>) -> SettingsActions {
     let mut actions = SettingsActions {
         open_folder: false,
         rescan: false,
+        simulate_trigger_tap: false,
+        clear_pending_queue: false,
     };
 
     if *model.tab == Tab::Listen && model.voice_state.is_animated() {
@@ -184,10 +193,12 @@ pub fn show(ctx: &egui::Context, model: &mut SettingsModel<'_>) -> SettingsActio
                             theme::FONT_CONTROL,
                             theme::TEXT_PRIMARY,
                         ));
-                        let sub = if ready_count > 0 {
-                            format!("已校验 {ready_count} 个模型 · 引擎待接入")
+                        let sub = if !model.active_model_label.is_empty() {
+                            format!("已加载：{}", model.active_model_label)
+                        } else if ready_count > 0 {
+                            format!("已校验 {ready_count} 个模型 · 正在加载")
                         } else {
-                            "校验模式 · 引擎尚未接入".to_string()
+                            "未发现可用模型包".to_string()
                         };
                         ui.label(theme::text_regular(sub, 11.0, theme::TEXT_SECONDARY));
                     });
@@ -240,7 +251,7 @@ pub fn show(ctx: &egui::Context, model: &mut SettingsModel<'_>) -> SettingsActio
                     ui.set_width(ui.available_width());
                     match *model.tab {
                         Tab::General => page_general(ui, model.tab, ready_count),
-                        Tab::Listen => page_listen(ui, model),
+                        Tab::Listen => page_listen(ui, model, &mut actions),
                         Tab::Models => page_models(ui, model, &mut actions),
                         Tab::Lexicon => page_lexicon(ui),
                         Tab::Input => page_input(ui),
@@ -444,7 +455,7 @@ fn page_general(ui: &mut egui::Ui, current_tab: &mut Tab, ready_count: usize) {
     );
 }
 
-fn page_listen(ui: &mut egui::Ui, model: &mut SettingsModel<'_>) {
+fn page_listen(ui: &mut egui::Ui, model: &mut SettingsModel<'_>, actions: &mut SettingsActions) {
     let default_key = if cfg!(windows) { "Right Ctrl" } else { "Fn" };
     let platform_label = if cfg!(windows) { "Windows" } else { "macOS" };
 
@@ -500,7 +511,36 @@ fn page_listen(ui: &mut egui::Ui, model: &mut SettingsModel<'_>) {
         );
     });
 
-    section_heading(ui, "悬浮窗五态预览（仅界面演示，未接录音与识别）");
+    section_heading(ui, "V2 实时听写管线状态与模拟触发");
+    card(ui, |ui| {
+        setting_row(ui, "热键监听", Some(model.hotkey_status_text), |ui| {
+            let btn_label = if model.live_pipeline_active {
+                "模拟停止"
+            } else {
+                "模拟触发聆听"
+            };
+            if theme::action_button(ui, btn_label, None, true, true).clicked() {
+                actions.simulate_trigger_tap = true;
+            }
+        });
+        row_divider(ui);
+        setting_row(ui, "音频输入源", Some(model.audio_status_text), |ui| {
+            if model.pending_queue_len > 0
+                && theme::action_button(
+                    ui,
+                    &format!("清空待上屏（{}）", model.pending_queue_len),
+                    None,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                actions.clear_pending_queue = true;
+            }
+        });
+    });
+
+    section_heading(ui, "悬浮窗五态预览（待机时可切换演示动画）");
     card(ui, |ui| {
         egui::Frame::new()
             .inner_margin(Margin::symmetric(18, 14))
