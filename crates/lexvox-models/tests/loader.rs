@@ -360,3 +360,53 @@ fn all_nine_reasons_have_unique_codes_and_user_messages() {
         9
     );
 }
+
+#[test]
+fn builtin_only_loads_when_user_dir_is_empty_and_survives_rescan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = ModelDirs {
+        builtin: tmp.path().join("builtin"),
+        user: tmp.path().join("models"),
+    };
+    dirs.ensure_user().unwrap();
+    write_package(&dirs.builtin);
+    fs::write(
+        dirs.builtin.join("SHA256SUMS"),
+        format!("{:x}  {WEIGHT}\n", Sha256::digest(DATA)),
+    )
+    .unwrap();
+
+    let mut scanner = Scanner::new(dirs.clone());
+    let rows = scanner.rescan();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].builtin);
+    let Status::Ready(pkg) = &rows[0].status else {
+        panic!("空用户目录下内置模型应直接就绪");
+    };
+    assert_eq!(pkg.id, ID);
+    assert_eq!(preferred(&rows, ID).unwrap().files, [dirs.builtin.join(WEIGHT)]);
+
+    let rescanned = scanner.rescan();
+    assert_eq!(rescanned, rows);
+}
+
+#[test]
+fn tampered_builtin_file_is_rejected_with_checksum_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = ModelDirs {
+        builtin: tmp.path().join("builtin"),
+        user: tmp.path().join("models"),
+    };
+    dirs.ensure_user().unwrap();
+    write_package(&dirs.builtin);
+
+    let mut tampered = DATA.to_vec();
+    tampered[0] ^= 0x01;
+    fs::write(dirs.builtin.join(WEIGHT), &tampered).unwrap();
+
+    let rows = Scanner::new(dirs).rescan();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].builtin);
+    assert_eq!(rows[0].status, Status::Rejected(ChecksumMismatch));
+    assert!(preferred(&rows, ID).is_none());
+}

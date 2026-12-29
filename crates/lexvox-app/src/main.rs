@@ -1784,11 +1784,11 @@ impl eframe::App for Shell {
                     self.diag_logger.log(
                         LogLevel::Info,
                         "models",
-                        &format!("模型加载成功 {label} ({load_ms} ms)"),
+                        &format!("模型加载成功 {label} builtin={builtin} ({load_ms} ms)"),
                     );
                     if self.launch.auto_trigger && !self.auto_triggered {
                         eprintln!(
-                            "[LEXVOX-SMOKE] model_loaded=\"{label}\" load_ms={load_ms} threads={} low_cpu={}",
+                            "[LEXVOX-SMOKE] model_loaded=\"{label}\" builtin={builtin} load_ms={load_ms} threads={} low_cpu={}",
                             effective_threads(self.config_store.get().engine.threads),
                             self.config_store.get().engine.low_cpu
                         );
