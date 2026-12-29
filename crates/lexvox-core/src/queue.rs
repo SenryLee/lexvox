@@ -1,4 +1,5 @@
 use lexvox_asr::Word;
+use lexvox_store::AuditEdit;
 use std::collections::VecDeque;
 
 /// 句段定稿原因（同时用于队列元数据与调试追踪）。
@@ -37,22 +38,29 @@ impl FinalizeReason {
     }
 }
 
-/// 一条已定稿、等待 V3 上屏模块消费的文本条目。
+/// 一条已定稿、等待上屏模块消费的文本条目（携带审计前三文本与失败重试元数据）。
 ///
-/// 强约束（spec §0.2 / §3.1 / §7.1）：
+/// 强约束（spec §0.2 / §3.1 / §7.1 / §7.5）：
 /// - 句内 `Partial` 绝不进入本队列，仅显示在悬浮窗预览区；
-/// - 只有经句末或 `finish()` 定稿的 `Commit` 文本才会进入本队列。
+/// - 只有经句末或 `finish()` 定稿的 `Commit` 文本经纠错润色后才会进入本队列；
+/// - `text` 与 `after_polish` 保持一致，即实际待上屏的最终文本。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingUtterance {
     pub id: u64,
     pub segment_index: u32,
     pub text: String,
+    pub raw_commit: String,
+    pub after_correction: String,
+    pub after_polish: String,
+    pub edits: Vec<AuditEdit>,
     pub words: Vec<Word>,
     pub reason: FinalizeReason,
     pub committed_at_ms: u64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
 }
 
-/// 应用内待上屏 FIFO 队列（为 V3 合成键入/粘贴上屏预留的稳定结构）。
+/// 应用内待上屏 FIFO 队列（支持失败保留队头与按序重试）。
 #[derive(Clone, Debug, Default)]
 pub struct PendingCommitQueue {
     next_id: u64,
@@ -64,7 +72,7 @@ impl PendingCommitQueue {
         Self::default()
     }
 
-    /// 入队一条定稿文本；空白文本自动忽略，返回入队后的条目引用。
+    /// 入队一条未经后处理的纯定稿文本（`raw_commit == after_correction == after_polish`）。
     pub fn enqueue(
         &mut self,
         segment_index: u32,
@@ -73,24 +81,75 @@ impl PendingCommitQueue {
         reason: FinalizeReason,
         committed_at_ms: u64,
     ) -> Option<&PendingUtterance> {
-        let trimmed = text.trim();
+        let trimmed = text.trim().to_owned();
         if trimmed.is_empty() {
+            return None;
+        }
+        self.enqueue_processed(
+            segment_index,
+            trimmed.clone(),
+            trimmed.clone(),
+            trimmed,
+            Vec::new(),
+            words,
+            reason,
+            committed_at_ms,
+        )
+    }
+
+    /// 入队一条已经过纠错润色的定稿文本（保留审计前三文本与逐条改动）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_processed(
+        &mut self,
+        segment_index: u32,
+        raw_commit: String,
+        after_correction: String,
+        after_polish: String,
+        edits: Vec<AuditEdit>,
+        words: Vec<Word>,
+        reason: FinalizeReason,
+        committed_at_ms: u64,
+    ) -> Option<&PendingUtterance> {
+        let polished_trimmed = after_polish.trim();
+        if polished_trimmed.is_empty() {
             return None;
         }
         self.next_id += 1;
         let item = PendingUtterance {
             id: self.next_id,
             segment_index,
-            text: trimmed.to_owned(),
+            text: polished_trimmed.to_owned(),
+            raw_commit: raw_commit.trim().to_owned(),
+            after_correction: after_correction.trim().to_owned(),
+            after_polish: polished_trimmed.to_owned(),
+            edits,
             words,
             reason,
             committed_at_ms,
+            attempts: 0,
+            last_error: None,
         };
         self.items.push_back(item);
         self.items.back()
     }
 
-    /// V3 上屏线程按 FIFO 顺序弹出下一条待上屏定稿句。
+    /// 将已构建的条目追加到另一个队列尾部（用于 `DictationCoordinator` 移交到运行时持久化队列）。
+    pub fn push_existing(&mut self, mut item: PendingUtterance) {
+        self.next_id += 1;
+        item.id = self.next_id;
+        self.items.push_back(item);
+    }
+
+    /// 上屏调度器查看队头（可变引用以便失败时记录重试次数与错误而不弹出）。
+    pub fn peek_next_mut(&mut self) -> Option<&mut PendingUtterance> {
+        self.items.front_mut()
+    }
+
+    pub fn peek_next(&self) -> Option<&PendingUtterance> {
+        self.items.front()
+    }
+
+    /// 上屏成功后按 FIFO 顺序弹出队头。
     pub fn pop_next(&mut self) -> Option<PendingUtterance> {
         self.items.pop_front()
     }

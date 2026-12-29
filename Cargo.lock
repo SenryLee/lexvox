@@ -1598,7 +1598,10 @@ dependencies = [
  "lexvox-asr",
  "lexvox-audio",
  "lexvox-hotkey",
+ "lexvox-inject",
+ "lexvox-lexicon",
  "lexvox-models",
+ "lexvox-store",
  "tempfile",
 ]
 
@@ -1609,6 +1612,9 @@ version = "0.1.0"
 [[package]]
 name = "lexvox-inject"
 version = "0.1.0"
+dependencies = [
+ "lexvox-store",
+]
 
 [[package]]
 name = "lexvox-lexicon"

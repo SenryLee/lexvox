@@ -1,8 +1,10 @@
 use crate::{
+    dispatch::InjectionDispatcher,
     pipeline::{
-        DictationCoordinator, PipelineConfig, PipelinePhase, PipelineSnapshot, StepOutcome,
+        DictationCoordinator, PipelineConfig, PipelinePhase, PipelineSnapshot, PreviewDisplayMode,
+        StepOutcome,
     },
-    queue::FinalizeReason,
+    queue::{FinalizeReason, PendingCommitQueue},
 };
 use lexvox_asr::AsrModel;
 use lexvox_audio::AudioSource;
@@ -10,7 +12,10 @@ use lexvox_hotkey::{
     HotkeyBackendStatus, HotkeyController, PipelineBusyState, SimulatedTrigger, TriggerAction,
     TriggerConfig, TriggerStateMachine,
 };
+use lexvox_inject::{InjectionConfig, TextInjector};
+use lexvox_lexicon::{LEXICON_VERSION, PostProcessor};
 use lexvox_models::ModelSlot;
+use lexvox_store::AuditHistoryStore;
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -20,10 +25,23 @@ use std::{
 /// 音频源工厂：每次开始聆听时创建一个新音频源（麦克风、WAV 文件或测试注入源）。
 pub type AudioSourceFactory = Box<dyn FnMut() -> Box<dyn AudioSource> + Send + 'static>;
 
+/// V3 可选运行时服务集合：法律纠错润色器、平台上屏器与审计四文本持久化存储。
+#[derive(Default)]
+pub struct RuntimeServices {
+    pub post_processor: Option<Arc<PostProcessor>>,
+    pub injector: Option<Arc<dyn TextInjector>>,
+    pub injection_config: InjectionConfig,
+    pub audit_store: Option<AuditHistoryStore>,
+}
+
 /// 外部发给管线运行时的控制指令。
 pub enum PipelineCommand {
-    /// 主动清空待上屏队列（如 V3 消费或 UI 复位）。
+    /// 主动清空待上屏队列（如 UI 复位）。
     ClearPendingQueue,
+    /// 重试待上屏队列中尚未成功上屏的定稿句（spec §11 / V3 失败重试语义）。
+    RetryPendingInjection,
+    /// 热更新上屏配置（如切换逐句键入 / 剪贴板粘贴模式）。
+    UpdateInjectionConfig(InjectionConfig),
     /// 关闭后台线程。
     Shutdown,
 }
@@ -57,6 +75,14 @@ impl PipelineHandle {
         let _ = self.cmd_tx.send(PipelineCommand::ClearPendingQueue);
     }
 
+    pub fn retry_pending_injection(&self) {
+        let _ = self.cmd_tx.send(PipelineCommand::RetryPendingInjection);
+    }
+
+    pub fn update_injection_config(&self, cfg: InjectionConfig) {
+        let _ = self.cmd_tx.send(PipelineCommand::UpdateInjectionConfig(cfg));
+    }
+
     pub fn shutdown(mut self) {
         let _ = self.cmd_tx.send(PipelineCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
@@ -74,16 +100,38 @@ impl Drop for PipelineHandle {
     }
 }
 
-/// 管线运行时：在独立后台线程衔接热键状态机、音频源、`ModelSlot` 与 UI 回调。
+/// 管线运行时：在独立后台线程衔接热键状态机、音频源、`ModelSlot`、法律纠错润色、串行上屏与 UI 回调。
 pub struct PipelineRuntime;
 
 impl PipelineRuntime {
+    /// V2 兼容入口（不挂载自动上屏与后处理）。
     pub fn spawn(
+        model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>>,
+        source_factory: AudioSourceFactory,
+        hotkey: HotkeyController,
+        trigger_cfg: TriggerConfig,
+        pipeline_cfg: PipelineConfig,
+        on_update: impl FnMut(PipelineSnapshot) + Send + 'static,
+    ) -> Result<PipelineHandle, std::io::Error> {
+        Self::spawn_with_services(
+            model_slot,
+            source_factory,
+            hotkey,
+            trigger_cfg,
+            pipeline_cfg,
+            RuntimeServices::default(),
+            on_update,
+        )
+    }
+
+    /// V3 全链路入口：接入 32 短语解码偏置、定稿同音/别名纠错润色、串行上屏与失败队列重试。
+    pub fn spawn_with_services(
         model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>>,
         mut source_factory: AudioSourceFactory,
         hotkey: HotkeyController,
         trigger_cfg: TriggerConfig,
         pipeline_cfg: PipelineConfig,
+        services: RuntimeServices,
         mut on_update: impl FnMut(PipelineSnapshot) + Send + 'static,
     ) -> Result<PipelineHandle, std::io::Error> {
         let sim = hotkey.simulator();
@@ -97,11 +145,30 @@ impl PipelineRuntime {
         let shared_snap = Arc::new(Mutex::new(initial_snap));
         let snap_bg = Arc::clone(&shared_snap);
 
+        let post_processor = services.post_processor;
+        let lexicon_version = post_processor
+            .as_ref()
+            .map(|p| p.lexicon_version().to_owned())
+            .unwrap_or_else(|| LEXICON_VERSION.to_owned());
+        let mut dispatcher = services.injector.map(|inj| {
+            let mut d = InjectionDispatcher::new(
+                inj,
+                services.injection_config,
+                pipeline_cfg.lang.clone(),
+                lexicon_version,
+            );
+            if let Some(store) = services.audit_store {
+                d = d.with_audit_store(store);
+            }
+            d
+        });
+
         let handle = thread::Builder::new()
             .name("lexvox-pipeline".into())
             .spawn(move || {
                 let epoch = Instant::now();
                 let mut sm = TriggerStateMachine::new(trigger_cfg);
+                let mut pending_queue = PendingCommitQueue::new();
                 let mut last_snap = snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut publish = |snap: PipelineSnapshot| {
                     if snap != last_snap {
@@ -117,16 +184,43 @@ impl PipelineRuntime {
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             PipelineCommand::ClearPendingQueue => {
+                                pending_queue.clear();
                                 let mut snap =
                                     snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 snap.pending_queue_len = 0;
                                 snap.latest_committed_text.clear();
                                 snap.all_committed_text.clear();
-                                snap.display_mode = crate::PreviewDisplayMode::Empty;
-                                if snap.phase == PipelinePhase::Done {
+                                snap.last_injection_error = None;
+                                snap.error_message = None;
+                                snap.display_mode = if !snap.last_injected_text.is_empty() {
+                                    PreviewDisplayMode::InjectedDone
+                                } else {
+                                    PreviewDisplayMode::Empty
+                                };
+                                if matches!(snap.phase, PipelinePhase::Done | PipelinePhase::Error)
+                                {
                                     snap.phase = PipelinePhase::Idle;
                                 }
                                 publish(snap);
+                            }
+                            PipelineCommand::RetryPendingInjection => {
+                                if let Some(disp) = dispatcher.as_mut() {
+                                    let _ = disp.drain_queue(&mut pending_queue);
+                                    let mut snap =
+                                        snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    apply_queue_and_dispatch_state(
+                                        &mut snap,
+                                        &pending_queue,
+                                        Some(disp),
+                                        false,
+                                    );
+                                    publish(snap);
+                                }
+                            }
+                            PipelineCommand::UpdateInjectionConfig(cfg) => {
+                                if let Some(disp) = dispatcher.as_mut() {
+                                    disp.set_injection_config(cfg);
+                                }
                             }
                             PipelineCommand::Shutdown => shutdown = true,
                         }
@@ -154,11 +248,21 @@ impl PipelineRuntime {
                     let model_ref: Option<&dyn AsrModel> =
                         active.as_ref().map(|a| a.model.as_ref());
                     let mut coord = DictationCoordinator::new(model_ref, pipeline_cfg.clone());
+                    if let Some(proc_arc) = &post_processor {
+                        coord = coord.with_post_processor(Arc::clone(proc_arc));
+                    }
                     let start_ms = epoch.elapsed().as_millis() as u64;
 
                     if coord.start_listening(start_ms).is_err() {
                         sm.reset_to_idle(start_ms);
-                        publish(coord.snapshot());
+                        let mut snap = coord.snapshot();
+                        apply_queue_and_dispatch_state(
+                            &mut snap,
+                            &pending_queue,
+                            dispatcher.as_ref(),
+                            false,
+                        );
+                        publish(snap);
                         continue;
                     }
 
@@ -169,29 +273,52 @@ impl PipelineRuntime {
                         Err(err) => {
                             coord.report_error(err.to_string());
                             sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
-                            publish(coord.snapshot());
+                            let mut snap = coord.snapshot();
+                            apply_queue_and_dispatch_state(
+                                &mut snap,
+                                &pending_queue,
+                                dispatcher.as_ref(),
+                                false,
+                            );
+                            publish(snap);
                             continue;
                         }
                     };
 
-                    publish(coord.snapshot());
+                    {
+                        let mut snap = coord.snapshot();
+                        apply_queue_and_dispatch_state(
+                            &mut snap,
+                            &pending_queue,
+                            dispatcher.as_ref(),
+                            true,
+                        );
+                        publish(snap);
+                    }
 
-                    // 5. 实时音频 -> VAD -> ASR 流式循环
+                    // 5. 实时音频 -> VAD -> ASR 流式循环（句末 Commit 实时送入上屏队列并消费）
                     let mut stop_reason: Option<FinalizeReason> = None;
                     let mut cancelled = false;
                     while coord.phase() == PipelinePhase::Listening {
-                        // 检查关闭命令
                         while let Ok(cmd) = cmd_rx.try_recv() {
-                            if matches!(cmd, PipelineCommand::Shutdown) {
-                                shutdown = true;
-                                cancelled = true;
+                            match cmd {
+                                PipelineCommand::Shutdown => {
+                                    shutdown = true;
+                                    cancelled = true;
+                                }
+                                PipelineCommand::UpdateInjectionConfig(cfg) => {
+                                    if let Some(disp) = dispatcher.as_mut() {
+                                        disp.set_injection_config(cfg);
+                                    }
+                                }
+                                PipelineCommand::ClearPendingQueue
+                                | PipelineCommand::RetryPendingInjection => {}
                             }
                         }
                         if shutdown {
                             break;
                         }
 
-                        // 检查热键停止/取消事件与宽限期
                         while let Some(ev) = hotkey.try_recv() {
                             match sm.on_event(ev, PipelineBusyState::Listening) {
                                 Some(TriggerAction::StopListening) => {
@@ -216,12 +343,24 @@ impl PipelineRuntime {
                             break;
                         }
 
-                        // 读取下一帧音频（15ms 超时以兼顾热键响应与 CPU 空闲）
                         match stream.recv_frame(Duration::from_millis(15)) {
                             Ok(Some(frame)) => {
                                 let now_ms = epoch.elapsed().as_millis() as u64;
                                 let outcome = coord.push_frame(&frame, now_ms);
-                                publish(coord.snapshot());
+                                transfer_commits_and_drain(
+                                    coord.queue_mut(),
+                                    &mut pending_queue,
+                                    dispatcher.as_mut(),
+                                );
+                                let mut snap = coord.snapshot();
+                                let still_active = outcome != StepOutcome::Stopped;
+                                apply_queue_and_dispatch_state(
+                                    &mut snap,
+                                    &pending_queue,
+                                    dispatcher.as_ref(),
+                                    still_active,
+                                );
+                                publish(snap);
                                 if outcome == StepOutcome::Stopped {
                                     sm.reset_to_idle(now_ms);
                                     break;
@@ -236,7 +375,14 @@ impl PipelineRuntime {
                             Err(err) => {
                                 coord.report_error(err.to_string());
                                 sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
-                                publish(coord.snapshot());
+                                let mut snap = coord.snapshot();
+                                apply_queue_and_dispatch_state(
+                                    &mut snap,
+                                    &pending_queue,
+                                    dispatcher.as_ref(),
+                                    false,
+                                );
+                                publish(snap);
                                 break;
                             }
                         }
@@ -247,17 +393,41 @@ impl PipelineRuntime {
                     if cancelled {
                         coord.cancel_listening();
                         sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
-                        publish(coord.snapshot());
+                        let mut snap = coord.snapshot();
+                        apply_queue_and_dispatch_state(
+                            &mut snap,
+                            &pending_queue,
+                            dispatcher.as_ref(),
+                            false,
+                        );
+                        publish(snap);
                     } else if let Some(reason) = stop_reason {
                         let now_ms = epoch.elapsed().as_millis() as u64;
-                        // 先广播进入「识别中（Processing）」态，方便 UI 呈现尾句定稿过程。
                         let mut proc_snap = coord.snapshot();
                         proc_snap.phase = PipelinePhase::Processing;
+                        apply_queue_and_dispatch_state(
+                            &mut proc_snap,
+                            &pending_queue,
+                            dispatcher.as_ref(),
+                            true,
+                        );
                         publish(proc_snap);
 
                         coord.stop_listening(reason, now_ms);
+                        transfer_commits_and_drain(
+                            coord.queue_mut(),
+                            &mut pending_queue,
+                            dispatcher.as_mut(),
+                        );
                         sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
-                        publish(coord.snapshot());
+                        let mut final_snap = coord.snapshot();
+                        apply_queue_and_dispatch_state(
+                            &mut final_snap,
+                            &pending_queue,
+                            dispatcher.as_ref(),
+                            false,
+                        );
+                        publish(final_snap);
                     }
 
                     if shutdown {
@@ -273,5 +443,68 @@ impl PipelineRuntime {
             snapshot: shared_snap,
             thread: Some(handle),
         })
+    }
+}
+
+fn transfer_commits_and_drain(
+    src: &mut PendingCommitQueue,
+    dst: &mut PendingCommitQueue,
+    dispatcher: Option<&mut InjectionDispatcher>,
+) {
+    while let Some(item) = src.pop_next() {
+        dst.push_existing(item);
+    }
+    if let Some(disp) = dispatcher
+        && !dst.is_empty()
+    {
+        let _ = disp.drain_queue(dst);
+    }
+}
+
+fn apply_queue_and_dispatch_state(
+    snap: &mut PipelineSnapshot,
+    pending_queue: &PendingCommitQueue,
+    dispatcher: Option<&InjectionDispatcher>,
+    session_active: bool,
+) {
+    snap.pending_queue_len = pending_queue.len();
+    snap.latest_committed_text = pending_queue
+        .peek_latest()
+        .map(|u| u.text.clone())
+        .unwrap_or_default();
+    snap.all_committed_text = pending_queue.combined_text();
+
+    if let Some(disp) = dispatcher {
+        snap.injected_count = disp.injected_count();
+        snap.last_injected_text = disp.last_injected_text().to_owned();
+        snap.last_injection_error = disp.last_error().map(str::to_owned);
+        snap.latest_audit = disp.latest_audit().cloned();
+    }
+
+    if !snap.preview_text.is_empty() {
+        snap.display_mode = PreviewDisplayMode::StreamingPreview;
+    } else if !pending_queue.is_empty() {
+        snap.display_mode = PreviewDisplayMode::FinalizedPending;
+    } else if !snap.last_injected_text.is_empty() {
+        snap.display_mode = PreviewDisplayMode::InjectedDone;
+    } else {
+        snap.display_mode = PreviewDisplayMode::Empty;
+    }
+
+    if !session_active {
+        if let Some(inj_err) = &snap.last_injection_error
+            && !pending_queue.is_empty()
+        {
+            snap.phase = PipelinePhase::Error;
+            snap.error_message = Some(inj_err.clone());
+        } else if snap.error_message.is_none() {
+            if !pending_queue.is_empty() || snap.injected_count > 0 {
+                snap.phase = PipelinePhase::Done;
+            } else if snap.phase == PipelinePhase::Error {
+                // 保持无模型/音频错误态不变
+            } else {
+                snap.phase = PipelinePhase::Idle;
+            }
+        }
     }
 }

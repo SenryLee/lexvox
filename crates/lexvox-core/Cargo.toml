@@ -8,7 +8,10 @@ publish.workspace = true
 lexvox-asr = { path = "../lexvox-asr" }
 lexvox-audio = { path = "../lexvox-audio" }
 lexvox-hotkey = { path = "../lexvox-hotkey" }
+lexvox-inject = { path = "../lexvox-inject" }
+lexvox-lexicon = { path = "../lexvox-lexicon" }
 lexvox-models = { path = "../lexvox-models" }
+lexvox-store = { path = "../lexvox-store" }
 
 [dev-dependencies]
 tempfile = "3"

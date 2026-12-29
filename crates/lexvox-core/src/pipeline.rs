@@ -4,7 +4,9 @@ use crate::{
 };
 use lexvox_asr::{AsrEvent, AsrModel, AsrSession, DEFAULT_BEAM, SessionOptions, Word, join_words};
 use lexvox_audio::{AudioFrame, AudioRingBuffer, TARGET_SAMPLE_RATE};
-use std::{error::Error, fmt};
+use lexvox_lexicon::PostProcessor;
+use lexvox_store::AuditRecord;
+use std::{error::Error, fmt, sync::Arc};
 
 /// 单次录音软上限默认 120 秒（spec §0.1 / §8.1，V4 接入设置页 10–600 秒可调）。
 pub const SOFT_DURATION_LIMIT_SECS: u64 = 120;
@@ -26,15 +28,17 @@ pub enum PipelinePhase {
     Error,
 }
 
-/// 悬浮窗文本区语义状态：显式区分「预览中」与「已定稿待上屏」。
+/// 悬浮窗文本区语义状态：显式区分「预览中」「已定稿待上屏」「已上屏完成」。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PreviewDisplayMode {
     #[default]
     Empty,
     /// 流式增量预览（partial），仅展示于悬浮窗、绝不上屏。
     StreamingPreview,
-    /// 段末已定稿并留在应用内待上屏队列（等待 V3 上屏消费）。
+    /// 段末已定稿并留在应用内待上屏队列（等待上屏消费或上屏失败待重试）。
     FinalizedPending,
+    /// 已完成纠错润色并成功上屏至目标应用（已上屏不回改，D4）。
+    InjectedDone,
 }
 
 /// 听写管线配置（V2 以内置常量为主，V4 接入设置页）。
@@ -126,12 +130,23 @@ pub struct PipelineSnapshot {
     pub first_partial_wall_ms: Option<f64>,
     pub first_partial_audio_ms: Option<f64>,
     pub error_message: Option<String>,
+    /// 最近成功上屏的定稿文本（纠错润色后）。
+    pub last_injected_text: String,
+    /// 累计成功上屏句数。
+    pub injected_count: usize,
+    /// 最近一次上屏失败原因（非空时悬浮窗呈错误态并提供重试）。
+    pub last_injection_error: Option<String>,
+    /// 最近一条审计四文本记录（原始定稿、纠错后、润色后、实际送入上屏）。
+    pub latest_audit: Option<AuditRecord>,
+    /// 当前会话实际送入 TinyASR 的解码偏置短语数（严格 ≤32）。
+    pub active_bias_phrase_count: usize,
 }
 
 /// 纯同步确定性听写协调器：可直接用真实 `TinyAsrModel` 或测试 Mock 模型驱动，无需线程或真等 120 秒。
 pub struct DictationCoordinator<'m> {
     cfg: PipelineConfig,
     model: Option<&'m dyn AsrModel>,
+    post_processor: Option<Arc<PostProcessor>>,
     session: Option<Box<dyn AsrSession + 'm>>,
     vad: EndpointDetector,
     ring: AudioRingBuffer,
@@ -148,6 +163,7 @@ pub struct DictationCoordinator<'m> {
     first_partial_audio_ms: Option<f64>,
     rollover_flash_frames: u32,
     gated_waiting_onset: bool,
+    active_bias_phrase_count: usize,
     error_message: Option<String>,
 }
 
@@ -157,6 +173,7 @@ impl<'m> DictationCoordinator<'m> {
         Self {
             cfg,
             model,
+            post_processor: None,
             session: None,
             vad,
             ring: AudioRingBuffer::default_10s(),
@@ -173,8 +190,15 @@ impl<'m> DictationCoordinator<'m> {
             first_partial_audio_ms: None,
             rollover_flash_frames: 0,
             gated_waiting_onset: false,
+            active_bias_phrase_count: 0,
             error_message: None,
         }
+    }
+
+    /// 挂载 V3 法律词表偏置与后处理引擎（每次新建会话自动下发 ≤32 偏置短语，定稿 Commit 自动纠错润色）。
+    pub fn with_post_processor(mut self, processor: Arc<PostProcessor>) -> Self {
+        self.post_processor = Some(processor);
+        self
     }
 
     pub fn config(&self) -> &PipelineConfig {
@@ -240,6 +264,11 @@ impl<'m> DictationCoordinator<'m> {
             first_partial_wall_ms: self.first_partial_wall_ms,
             first_partial_audio_ms: self.first_partial_audio_ms,
             error_message: self.error_message.clone(),
+            last_injected_text: String::new(),
+            injected_count: 0,
+            last_injection_error: None,
+            latest_audit: None,
+            active_bias_phrase_count: self.active_bias_phrase_count,
         }
     }
 
@@ -429,7 +458,7 @@ impl<'m> DictationCoordinator<'m> {
         Ok(())
     }
 
-    fn open_session(&self) -> Result<Box<dyn AsrSession + 'm>, PipelineError> {
+    fn open_session(&mut self) -> Result<Box<dyn AsrSession + 'm>, PipelineError> {
         let model = self.model.ok_or(PipelineError::NoActiveModel)?;
         let langs = model.languages();
         let chosen_lang = if langs.iter().any(|l| l == &self.cfg.lang) {
@@ -444,9 +473,24 @@ impl<'m> DictationCoordinator<'m> {
             low_cpu: self.cfg.low_cpu,
             ..SessionOptions::default()
         };
-        model
+        let mut session = model
             .create_session(chosen_lang, opts)
-            .map_err(|e| PipelineError::SessionCreateFailed(e.to_string()))
+            .map_err(|e| PipelineError::SessionCreateFailed(e.to_string()))?;
+
+        // spec §6.4：新建会话时按「用户词 → 选中板块 → 综合法律词」分层注入至多 32 条解码偏置短语。
+        if let Some(processor) = &self.post_processor {
+            let bias = processor.select_bias_phrases();
+            if !bias.phrases.is_empty() && bias.score > 0.0 {
+                let refs = bias.as_str_refs();
+                session.set_context_phrases(&refs, bias.score);
+                self.active_bias_phrase_count = refs.len();
+            } else {
+                self.active_bias_phrase_count = 0;
+            }
+        } else {
+            self.active_bias_phrase_count = 0;
+        }
+        Ok(session)
     }
 
     fn handle_asr_events(
@@ -471,16 +515,30 @@ impl<'m> DictationCoordinator<'m> {
                     }
                 }
                 AsrEvent::Commit(words) => {
-                    let text = join_words(&words);
-                    if !text.trim().is_empty() {
+                    let raw_text = join_words(&words);
+                    if !raw_text.trim().is_empty() {
                         self.record_first_word_if_needed(now_ms);
-                        self.queue.enqueue(
-                            self.segment_index.max(1),
-                            text,
-                            words,
-                            commit_reason,
-                            now_ms,
-                        );
+                        if let Some(processor) = &self.post_processor {
+                            let processed = processor.process(&raw_text);
+                            self.queue.enqueue_processed(
+                                self.segment_index.max(1),
+                                processed.raw_commit,
+                                processed.after_correction,
+                                processed.after_polish,
+                                processed.edits,
+                                words,
+                                commit_reason,
+                                now_ms,
+                            );
+                        } else {
+                            self.queue.enqueue(
+                                self.segment_index.max(1),
+                                raw_text,
+                                words,
+                                commit_reason,
+                                now_ms,
+                            );
+                        }
                         self.vad.on_utterance_committed();
                     }
                     self.preview_text.clear();
