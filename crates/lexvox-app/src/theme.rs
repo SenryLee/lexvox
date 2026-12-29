@@ -194,7 +194,7 @@ pub fn tag_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     ui.painter().galley(text_pos, galley, fg);
 }
 
-/// 规划中的只读默认值胶囊（比 egui 默认灰化按钮更柔和克制）。
+/// 只读信息胶囊（如界面语言等单值展示，比禁用按钮更柔和克制）。
 pub fn value_chip(ui: &mut egui::Ui, label: &str) {
     let galley =
         ui.painter()

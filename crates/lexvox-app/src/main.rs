@@ -102,6 +102,16 @@ fn effective_threads(cfg_threads: usize) -> usize {
     }
 }
 
+fn can_switch_model_in_phase(phase: PipelinePhase, model_loading: bool) -> Result<(), &'static str> {
+    if matches!(phase, PipelinePhase::Listening | PipelinePhase::Processing) {
+        return Err("录音或识别进行中禁止切换模型，请先停录后再切换。");
+    }
+    if model_loading {
+        return Err("已有模型正在加载中，请稍候。");
+    }
+    Ok(())
+}
+
 fn build_trigger_config(cfg: &AppConfig) -> TriggerConfig {
     let mode = match cfg.listen.activation_mode {
         ActivationModeSetting::PushToTalk => ActivationMode::PushToTalk,
@@ -910,13 +920,12 @@ impl Shell {
         pkg: Package,
         builtin: bool,
     ) -> Result<(), String> {
-        if self.is_live_recording() {
-            let err = "录音或识别进行中禁止切换模型，请先停录后再切换。".to_owned();
-            self.message = err.clone();
+        if let Err(reason) = can_switch_model_in_phase(self.snapshot.phase, self.model_loading) {
+            let err = reason.to_owned();
+            if self.is_live_recording() {
+                self.message = err.clone();
+            }
             return Err(err);
-        }
-        if self.model_loading {
-            return Err("已有模型正在加载中，请稍候。".into());
         }
 
         self.model_loading = true;
@@ -2036,5 +2045,14 @@ mod tests {
         assert!(!pcfg.auto_continue_on_soft_limit);
         assert!(pcfg.vad.auto_stop_on_silence);
         assert_eq!(pcfg.vad.auto_stop_silence_ms, 12_000);
+    }
+
+    #[test]
+    fn model_switch_is_blocked_while_recording_or_loading() {
+        assert!(can_switch_model_in_phase(PipelinePhase::Idle, false).is_ok());
+        assert!(can_switch_model_in_phase(PipelinePhase::Done, false).is_ok());
+        assert!(can_switch_model_in_phase(PipelinePhase::Listening, false).is_err());
+        assert!(can_switch_model_in_phase(PipelinePhase::Processing, false).is_err());
+        assert!(can_switch_model_in_phase(PipelinePhase::Idle, true).is_err());
     }
 }
