@@ -15,3 +15,10 @@ node_modules/
 __pycache__/
 *.pyc
 .venv/
+
+# Rust 与本地模型数据
+/target/
+*.tzf.gz
+*.onnx.gz
+*.bin.gz
+*.tpar.gz
