@@ -186,11 +186,17 @@ pub fn start_listener(
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
+    event_log_path: Option<std::path::PathBuf>,
 ) -> (HotkeyBackendStatus, Option<Box<dyn PlatformGuard>>) {
     if let Ok(mut d) = diagnostics.lock() {
         d.primary_key = primary;
         d.fallback_key = fallback;
         d.simulated_only = false;
+        d.tap_placement = "WH_KEYBOARD_LL".to_owned();
+        d.event_mask_desc = "WM_KEYDOWN|WM_KEYUP|WM_SYSKEYDOWN|WM_SYSKEYUP".to_owned();
+        d.runloop_add_mode = "Win32 GetMessageW".to_owned();
+        d.runloop_run_mode = "Win32 GetMessageW".to_owned();
+        d.event_log_path = event_log_path.as_ref().map(|p| p.display().to_string());
         d.tap_created = false;
         d.tap_running = false;
         d.tap_enabled = false;

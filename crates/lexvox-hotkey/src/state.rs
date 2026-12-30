@@ -5,6 +5,8 @@ pub enum TriggerKey {
     MacFn,
     /// macOS 默认备用键：Option + Space。
     MacOptionSpace,
+    /// macOS 单键备选：Right Option（标准 HID 修饰键，不受 Globe/表情面板拦截）。
+    MacRightOption,
     /// Windows 默认主键：Right Ctrl（标准 HID 事件）。
     WinRightCtrl,
     /// Windows 可选备用键：Ctrl + Space（注意可能与中文输入法冲突）。
@@ -32,17 +34,18 @@ impl TriggerKey {
         match self {
             Self::MacFn => "Fn / Globe",
             Self::MacOptionSpace => "Option + Space",
+            Self::MacRightOption => "Right Option",
             Self::WinRightCtrl => "Right Ctrl",
             Self::WinCtrlSpace => "Ctrl + Space",
         }
     }
 
-    /// 当前编译平台可选的触发键预设列表（macOS: Fn / Option+Space；Windows: Right Ctrl / Ctrl+Space）。
+    /// 当前编译平台可选的触发键预设列表（macOS: Fn / Option+Space / Right Option；Windows: Right Ctrl / Ctrl+Space）。
     pub fn platform_presets() -> &'static [Self] {
         if cfg!(windows) {
             &[Self::WinRightCtrl, Self::WinCtrlSpace]
         } else {
-            &[Self::MacFn, Self::MacOptionSpace]
+            &[Self::MacFn, Self::MacOptionSpace, Self::MacRightOption]
         }
     }
 }

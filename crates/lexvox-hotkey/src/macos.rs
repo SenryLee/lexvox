@@ -1,16 +1,19 @@
 #![cfg(target_os = "macos")]
 
 use crate::{
-    HotkeyBackendStatus, HotkeyDiagnostics, PlatformGuard, RawKeyEvent, SyntheticTapLoopback,
-    TriggerKey,
+    HotkeyBackendStatus, HotkeyDiagnostics, PlatformGuard, RawKeyEvent, RawKeyEventSample,
+    SyntheticTapLoopback, TriggerKey, append_event_log_lines,
     decoder::{
-        MAC_EVENT_FLAGS_CHANGED, MAC_EVENT_KEY_DOWN, MAC_EVENT_KEY_UP, MAC_FLAG_SECONDARY_FN,
-        MAC_KEYCODE_FN, MacKeyDecoder, is_mac_fn_keycode,
+        MAC_EVENT_FLAGS_CHANGED, MAC_EVENT_KEY_DOWN, MAC_EVENT_KEY_UP,
+        MAC_EVENT_TAP_DISABLED_BY_TIMEOUT, MAC_EVENT_TAP_DISABLED_BY_USER_INPUT,
+        MAC_FLAG_SECONDARY_FN, MAC_KEYCODE_FN, MacKeyDecoder, is_mac_fn_keycode,
+        mac_event_type_name,
     },
     now_unix_ms,
 };
 use std::{
     ffi::c_void,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -32,11 +35,9 @@ type CGEventFlags = u64;
 type CGEventField = u32;
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
-
-const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: CGEventType = 0xFFFF_FFFE;
-const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: CGEventType = 0xFFFF_FFFF;
 const K_CG_KEYBOARD_EVENT_KEYCODE: CGEventField = 9;
 
 type CGEventTapCallBack = unsafe extern "C" fn(
@@ -71,7 +72,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFRunLoopCommonModes: CFStringRef;
     static kCFRunLoopDefaultMode: CFStringRef;
     static kCFBooleanTrue: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: c_void;
@@ -141,12 +141,30 @@ pub fn request_input_monitoring_permission() -> bool {
     unsafe { CGRequestListenEventAccess() }
 }
 
+/// 回调线程无锁原子计数：杜绝在 `event_tap_callback` 中持锁或做磁盘 I/O 触发 `kCGEventTapDisabledByTimeout`。
+#[derive(Default)]
+struct TapAtomicCounters {
+    seq: AtomicU64,
+    flags_changed: AtomicU64,
+    key_down: AtomicU64,
+    key_up: AtomicU64,
+    fn_events: AtomicU64,
+    fallback_events: AtomicU64,
+    disabled_timeout: AtomicU64,
+    disabled_user_input: AtomicU64,
+    reenable_ok: AtomicU64,
+    reenable_fail: AtomicU64,
+    dropped_diag: AtomicU64,
+    fn_lock_inverted: AtomicBool,
+}
+
 struct TapContext {
     decoder: MacKeyDecoder,
     tx: mpsc::Sender<RawKeyEvent>,
+    diag_tx: mpsc::SyncSender<RawKeyEventSample>,
     started_at: Instant,
     tap_port: CFMachPortRef,
-    diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
+    counters: Arc<TapAtomicCounters>,
     probe_capture_active: Arc<AtomicBool>,
     probe_fn_events_seen: Arc<AtomicU64>,
 }
@@ -155,8 +173,15 @@ impl TapContext {
     fn now_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
     }
+
+    fn enqueue_sample(&self, sample: RawKeyEventSample) {
+        if self.diag_tx.try_send(sample).is_err() {
+            self.counters.dropped_diag.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
+/// `CGEventTap` 回调：严格零阻塞锁、零文件 I/O、零重计算，仅原子计数 + 非阻塞有界通道出队。
 unsafe extern "C" fn event_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: CGEventType,
@@ -168,10 +193,19 @@ unsafe extern "C" fn event_tap_callback(
     }
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
 
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    if event_type == MAC_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == MAC_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
-        let by_timeout = event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT;
+        let by_timeout = event_type == MAC_EVENT_TAP_DISABLED_BY_TIMEOUT;
+        if by_timeout {
+            ctx.counters
+                .disabled_timeout
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            ctx.counters
+                .disabled_user_input
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let reenabled = if !ctx.tap_port.is_null() {
             unsafe {
                 CGEventTapEnable(ctx.tap_port, true);
@@ -180,58 +214,100 @@ unsafe extern "C" fn event_tap_callback(
         } else {
             false
         };
-        if let Ok(mut d) = ctx.diagnostics.lock() {
-            if by_timeout {
-                d.disabled_by_timeout_count = d.disabled_by_timeout_count.saturating_add(1);
-            } else {
-                d.disabled_by_user_input_count = d.disabled_by_user_input_count.saturating_add(1);
-            }
-            if reenabled {
-                d.reenable_success_count = d.reenable_success_count.saturating_add(1);
-                d.tap_enabled = true;
-                d.last_error = None;
-            } else {
-                d.reenable_failed_count = d.reenable_failed_count.saturating_add(1);
-                d.tap_enabled = false;
-                d.last_error = Some(if by_timeout {
-                    "CGEventTap 因超时被系统禁用，自动重启用失败（请检查输入监控/辅助功能权限）。"
-                        .to_owned()
-                } else {
-                    "CGEventTap 被系统/用户输入禁用，自动重启用失败（请检查输入监控/辅助功能权限）。"
-                        .to_owned()
-                });
-            }
+        if reenabled {
+            ctx.counters.reenable_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            ctx.counters.reenable_fail.fetch_add(1, Ordering::Relaxed);
         }
+        let seq = ctx.counters.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.enqueue_sample(RawKeyEventSample {
+            seq,
+            unix_ms: now_unix_ms(),
+            event_type,
+            event_type_name: mac_event_type_name(event_type).to_owned(),
+            keycode: -1,
+            flags: 0,
+            decoded: Some(format!("auto_reenable_ok={reenabled}")),
+        });
         return event;
     }
 
     let flags = unsafe { CGEventGetFlags(event) };
     let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
     let at_ms = ctx.now_ms();
+    let unix_ms = now_unix_ms();
 
-    // 若正处于合成回环自测窗口，先记录 tap 实际收到的 Fn FlagsChanged 计数而不误触发录音。
+    // 若正处于合成回环自测窗口，仅记录回环计数，绝不污染物理按键计数。
     if ctx.probe_capture_active.load(Ordering::Relaxed)
         && event_type == MAC_EVENT_FLAGS_CHANGED
         && is_mac_fn_keycode(keycode)
     {
         ctx.probe_fn_events_seen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut d) = ctx.diagnostics.lock() {
-            d.last_event_unix_ms = Some(now_unix_ms());
-            d.last_event_summary = format!(
+        let seq = ctx.counters.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.enqueue_sample(RawKeyEventSample {
+            seq,
+            unix_ms,
+            event_type,
+            event_type_name: "FlagsChanged(SyntheticLoopback)".to_owned(),
+            keycode,
+            flags,
+            decoded: Some(format!(
                 "[自测回环] Tap 收到 FlagsChanged kc={keycode} secFn={}",
                 u8::from((flags & MAC_FLAG_SECONDARY_FN) != 0)
-            );
-        }
+            )),
+        });
         return event;
     }
 
-    if let Some(decoded) = ctx.decoder.decode(event_type, keycode, flags, at_ms) {
-        if let Ok(mut d) = ctx.diagnostics.lock() {
-            d.last_event_unix_ms = Some(now_unix_ms());
-            d.last_event_summary = decoded.summary;
-            d.fn_lock_inverted_detected = decoded.fn_lock_inverted;
+    match event_type {
+        MAC_EVENT_FLAGS_CHANGED => {
+            ctx.counters.flags_changed.fetch_add(1, Ordering::Relaxed);
+            if is_mac_fn_keycode(keycode) {
+                ctx.counters.fn_events.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        MAC_EVENT_KEY_DOWN => {
+            ctx.counters.key_down.fetch_add(1, Ordering::Relaxed);
+        }
+        MAC_EVENT_KEY_UP => {
+            ctx.counters.key_up.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+
+    let mut decoded_summary = None;
+    if let Some(decoded) = ctx.decoder.decode(event_type, keycode, flags, at_ms) {
+        ctx.counters
+            .fn_lock_inverted
+            .store(decoded.fn_lock_inverted, Ordering::Relaxed);
+        if matches!(
+            decoded.event,
+            RawKeyEvent::TriggerDown {
+                key: TriggerKey::MacOptionSpace | TriggerKey::MacRightOption,
+                ..
+            } | RawKeyEvent::TriggerUp {
+                key: TriggerKey::MacOptionSpace | TriggerKey::MacRightOption,
+                ..
+            }
+        ) {
+            ctx.counters.fallback_events.fetch_add(1, Ordering::Relaxed);
+        }
+        decoded_summary = Some(decoded.summary);
         let _ = ctx.tx.send(decoded.event);
+    }
+
+    // 记录每个 FlagsChanged 与 KeyDown 原始事件（type / keycode / flags / timestamp）供离线诊断与计数核查。
+    if event_type == MAC_EVENT_FLAGS_CHANGED || event_type == MAC_EVENT_KEY_DOWN || decoded_summary.is_some() {
+        let seq = ctx.counters.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.enqueue_sample(RawKeyEventSample {
+            seq,
+            unix_ms,
+            event_type,
+            event_type_name: mac_event_type_name(event_type).to_owned(),
+            keycode,
+            flags,
+            decoded: decoded_summary,
+        });
     }
 
     event
@@ -331,6 +407,7 @@ pub fn start_listener(
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
+    event_log_path: Option<PathBuf>,
 ) -> (HotkeyBackendStatus, Option<Box<dyn PlatformGuard>>) {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let stop_thread = Arc::clone(&stop_flag);
@@ -339,6 +416,13 @@ pub fn start_listener(
     let probe_fn_events_seen = Arc::new(AtomicU64::new(0));
     let probe_capture_cb = Arc::clone(&probe_capture_active);
     let probe_seen_cb = Arc::clone(&probe_fn_events_seen);
+    let counters = Arc::new(TapAtomicCounters::default());
+    let counters_thread = Arc::clone(&counters);
+
+    let mask: u64 = (1u64 << MAC_EVENT_KEY_DOWN)
+        | (1u64 << MAC_EVENT_KEY_UP)
+        | (1u64 << MAC_EVENT_FLAGS_CHANGED);
+    let mask_desc = format!("0x{mask:x} (KeyDown|KeyUp|FlagsChanged)");
 
     if let Ok(mut d) = diagnostics.lock() {
         d.primary_key = primary;
@@ -347,28 +431,32 @@ pub fn start_listener(
         d.tap_created = false;
         d.tap_running = false;
         d.tap_enabled = false;
+        d.event_mask_desc = mask_desc.clone();
+        d.runloop_add_mode = "kCFRunLoopDefaultMode".to_owned();
+        d.runloop_run_mode = "kCFRunLoopDefaultMode".to_owned();
+        d.event_log_path = event_log_path.as_ref().map(|p| p.display().to_string());
         d.last_error = None;
     }
 
     let spawn_res = thread::Builder::new()
         .name("lexvox-macos-hotkey".into())
         .spawn(move || {
-            let mask = (1u64 << MAC_EVENT_KEY_DOWN)
-                | (1u64 << MAC_EVENT_KEY_UP)
-                | (1u64 << MAC_EVENT_FLAGS_CHANGED);
-
+            let (diag_tx, diag_rx) = mpsc::sync_channel::<RawKeyEventSample>(256);
             let mut ctx = Box::new(TapContext {
                 decoder: MacKeyDecoder::new(primary, fallback),
                 tx,
+                diag_tx,
                 started_at,
                 tap_port: std::ptr::null_mut(),
-                diagnostics: Arc::clone(&diag_thread),
+                counters: Arc::clone(&counters_thread),
                 probe_capture_active: probe_capture_cb,
                 probe_fn_events_seen: probe_seen_cb,
             });
             let ctx_ptr = ctx.as_mut() as *mut TapContext as *mut c_void;
 
-            let tap = unsafe {
+            // 优先在 HID 入口挂载（在 HIToolbox 路由 Globe 之前捕获 Fn），若返回空则回退 Session 入口。
+            let mut placement_name = "kCGHIDEventTap";
+            let mut tap = unsafe {
                 CGEventTapCreate(
                     K_CG_HID_EVENT_TAP,
                     K_CG_HEAD_INSERT_EVENT_TAP,
@@ -378,6 +466,19 @@ pub fn start_listener(
                     ctx_ptr,
                 )
             };
+            if tap.is_null() {
+                placement_name = "kCGSessionEventTap";
+                tap = unsafe {
+                    CGEventTapCreate(
+                        K_CG_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        mask,
+                        event_tap_callback,
+                        ctx_ptr,
+                    )
+                };
+            }
 
             if tap.is_null() {
                 let listen_ok = is_input_monitoring_trusted();
@@ -396,14 +497,16 @@ pub fn start_listener(
                             .to_owned()
                     }
                     (true, true) => {
-                        "CGEventTapCreate 返回空指针（若刚重新授权，请完全退出并重启 LexVox）。"
+                        "CGEventTapCreate（HID 与 Session）均返回空指针（若刚重新授权，请完全退出并重启 LexVox）。"
                             .to_owned()
                     }
                 };
                 if let Ok(mut d) = diag_thread.lock() {
+                    d.tap_placement = "none".to_owned();
                     d.tap_created = false;
                     d.tap_running = false;
                     d.tap_enabled = false;
+                    d.permission_granted = listen_ok;
                     d.last_error = Some(msg.clone());
                 }
                 let _ = init_tx.send(Err(msg));
@@ -423,20 +526,32 @@ pub fn start_listener(
             }
 
             let rl = unsafe { CFRunLoopGetCurrent() };
+            // CFRunLoopAddSource 与 CFRunLoopRunInMode 严格统一使用 kCFRunLoopDefaultMode。
             let enabled = unsafe {
-                CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode);
                 CGEventTapEnable(tap, true);
                 CGEventTapIsEnabled(tap)
             };
             let listen_ok = is_input_monitoring_trusted();
+            if let Some(path) = &event_log_path {
+                append_event_log_lines(
+                    path,
+                    &[format!(
+                        "[{}][TAP_INIT] placement={placement_name} options=ListenOnly mask={mask_desc} add_mode=kCFRunLoopDefaultMode run_mode=kCFRunLoopDefaultMode enabled={enabled} listen_access={listen_ok} ax_trusted={}\n",
+                        now_unix_ms(),
+                        is_accessibility_trusted()
+                    )],
+                );
+            }
             if let Ok(mut d) = diag_thread.lock() {
+                d.tap_placement = placement_name.to_owned();
                 d.tap_created = true;
                 d.tap_running = true;
                 d.tap_enabled = enabled;
                 d.permission_granted = listen_ok;
                 d.last_error = if !listen_ok {
                     Some(
-                        "CGEventTap 句柄已创建，但系统「输入监控」未授权（CGPreflightListenEventAccess=false），跨应用全局按键会被 macOS 拦截。"
+                        "CGEventTap 句柄已创建，但系统「输入监控」未授权（CGPreflightListenEventAccess=false），跨应用全局按键会被 macOS 拦截（若系统设置已勾选仍如此，多半绑定了旧版 CDHash，请先点「−」移除旧项再重新添加）。"
                             .to_owned(),
                     )
                 } else if !enabled {
@@ -447,50 +562,109 @@ pub fn start_listener(
             }
             let _ = init_tx.send(Ok(()));
 
-            // 关键修复：CFRunLoopRunInMode 必须传入具体模式 kCFRunLoopDefaultMode；
-            // 传入伪模式 kCFRunLoopCommonModes 会立刻返回 kCFRunLoopRunFinished(1) 且永不分发任何事件！
             let mut loop_iter: u64 = 0;
+            let mut log_batch: Vec<String> = Vec::with_capacity(32);
             while !stop_thread.load(Ordering::Relaxed) {
                 unsafe {
                     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
                 }
                 loop_iter = loop_iter.saturating_add(1);
-                if loop_iter.is_multiple_of(5) {
-                    let is_en = unsafe { CGEventTapIsEnabled(tap) };
-                    let final_en = if !is_en {
-                        unsafe {
-                            CGEventTapEnable(tap, true);
-                            CGEventTapIsEnabled(tap)
-                        }
-                    } else {
-                        true
-                    };
-                    let cur_listen_ok = is_input_monitoring_trusted();
-                    if let Ok(mut d) = diag_thread.lock() {
-                        d.runloop_ticks = loop_iter;
-                        d.permission_granted = cur_listen_ok;
+
+                // 在回调外批量排空有界原始事件通道并落盘（绝不阻塞 event_tap_callback）。
+                let mut newest_sample: Option<RawKeyEventSample> = None;
+                let mut newest_decoded: Option<(u64, String)> = None;
+                log_batch.clear();
+                while let Ok(sample) = diag_rx.try_recv() {
+                    log_batch.push(sample.format_log_line());
+                    if let Some(dec) = &sample.decoded {
+                        newest_decoded = Some((sample.unix_ms, dec.clone()));
+                    }
+                    newest_sample = Some(sample);
+                }
+                if !log_batch.is_empty()
+                    && let Some(path) = &event_log_path
+                {
+                    append_event_log_lines(path, &log_batch);
+                }
+
+                let should_check_health = loop_iter.is_multiple_of(5);
+                if should_check_health || newest_sample.is_some() {
+                    let (final_en, cur_listen_ok) = if should_check_health {
+                        let is_en = unsafe { CGEventTapIsEnabled(tap) };
+                        let after_en = if !is_en {
+                            unsafe {
+                                CGEventTapEnable(tap, true);
+                                CGEventTapIsEnabled(tap)
+                            }
+                        } else {
+                            true
+                        };
                         if !is_en {
-                            if final_en {
-                                d.reenable_success_count =
-                                    d.reenable_success_count.saturating_add(1);
+                            if after_en {
+                                counters_thread.reenable_ok.fetch_add(1, Ordering::Relaxed);
                             } else {
-                                d.reenable_failed_count = d.reenable_failed_count.saturating_add(1);
+                                counters_thread.reenable_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(path) = &event_log_path {
+                                append_event_log_lines(
+                                    path,
+                                    &[format!(
+                                        "[{}][TAP_HEALTH] detected_disabled=true reenable_ok={after_en}\n",
+                                        now_unix_ms()
+                                    )],
+                                );
                             }
                         }
-                        d.tap_enabled = final_en;
-                        d.last_error = if !cur_listen_ok {
-                            Some(
-                                "CGEventTap 句柄已创建，但系统「输入监控」未授权（CGPreflightListenEventAccess=false），跨应用全局按键会被 macOS 拦截。"
-                                    .to_owned(),
-                            )
-                        } else if !final_en {
-                            Some(
-                                "检测到 CGEventTap 被禁用且自动重启用失败，请检查系统权限。"
-                                    .to_owned(),
-                            )
-                        } else {
-                            None
-                        };
+                        (Some(after_en), Some(is_input_monitoring_trusted()))
+                    } else {
+                        (None, None)
+                    };
+
+                    if let Ok(mut d) = diag_thread.lock() {
+                        d.runloop_ticks = loop_iter;
+                        d.raw_flags_changed_count =
+                            counters_thread.flags_changed.load(Ordering::Relaxed);
+                        d.raw_key_down_count = counters_thread.key_down.load(Ordering::Relaxed);
+                        d.raw_key_up_count = counters_thread.key_up.load(Ordering::Relaxed);
+                        d.fn_event_count = counters_thread.fn_events.load(Ordering::Relaxed);
+                        d.fallback_event_count =
+                            counters_thread.fallback_events.load(Ordering::Relaxed);
+                        d.disabled_by_timeout_count =
+                            counters_thread.disabled_timeout.load(Ordering::Relaxed);
+                        d.disabled_by_user_input_count =
+                            counters_thread.disabled_user_input.load(Ordering::Relaxed);
+                        d.reenable_success_count =
+                            counters_thread.reenable_ok.load(Ordering::Relaxed);
+                        d.reenable_failed_count =
+                            counters_thread.reenable_fail.load(Ordering::Relaxed);
+                        d.raw_dropped_log_count =
+                            counters_thread.dropped_diag.load(Ordering::Relaxed);
+                        d.fn_lock_inverted_detected =
+                            counters_thread.fn_lock_inverted.load(Ordering::Relaxed);
+                        if let Some(sample) = newest_sample {
+                            d.last_raw_event = Some(sample);
+                        }
+                        if let Some((ts, dec)) = newest_decoded {
+                            d.last_event_unix_ms = Some(ts);
+                            d.last_event_summary = dec;
+                        }
+                        if let (Some(en), Some(l_ok)) = (final_en, cur_listen_ok) {
+                            d.tap_enabled = en;
+                            d.permission_granted = l_ok;
+                            d.last_error = if !l_ok {
+                                Some(
+                                    "CGEventTap 句柄已创建，但系统「输入监控」未授权（CGPreflightListenEventAccess=false），跨应用全局按键会被 macOS 拦截（若系统设置已勾选仍如此，多半绑定了旧版 CDHash，请先点「−」移除旧项再重新添加）。"
+                                        .to_owned(),
+                                )
+                            } else if !en {
+                                Some(
+                                    "检测到 CGEventTap 被禁用且自动重启用失败，请检查系统权限。"
+                                        .to_owned(),
+                                )
+                            } else {
+                                None
+                            };
+                        }
                     }
                 }
             }

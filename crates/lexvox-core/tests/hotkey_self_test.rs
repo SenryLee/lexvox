@@ -126,6 +126,7 @@ fn synthetic_fn_self_test_drives_decoder_state_machine_and_starts_audio_source()
 
     let mut saw_self_test = false;
     let mut saw_listening_or_done = false;
+    let mut saw_sm_transition = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         if let Ok(snap) = rx.recv_timeout(Duration::from_millis(50)) {
@@ -135,10 +136,17 @@ fn synthetic_fn_self_test_drives_decoder_state_machine_and_starts_audio_source()
                 assert!(st.dispatched_to_channel);
                 saw_self_test = true;
             }
+            if snap.last_sm_transition.contains("Listening") {
+                saw_sm_transition = true;
+            }
             if matches!(snap.phase, PipelinePhase::Listening | PipelinePhase::Done) {
                 saw_listening_or_done = true;
             }
-            if saw_self_test && saw_listening_or_done && starts.load(Ordering::SeqCst) >= 1 {
+            if saw_self_test
+                && saw_listening_or_done
+                && saw_sm_transition
+                && starts.load(Ordering::SeqCst) >= 1
+            {
                 break;
             }
         }
@@ -146,6 +154,7 @@ fn synthetic_fn_self_test_drives_decoder_state_machine_and_starts_audio_source()
 
     assert!(saw_self_test, "应收到合成 Fn 自测报告");
     assert!(saw_listening_or_done, "合成 Fn 注入后应驱动管线进入聆听/完成态");
+    assert!(saw_sm_transition, "诊断快照应记录状态机迁移至 Listening 及原因");
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,

@@ -10,8 +10,8 @@ use lexvox_asr::AsrModel;
 use lexvox_audio::{AudioSource, TARGET_SAMPLE_RATE};
 use lexvox_hotkey::{
     HotkeyBackendStatus, HotkeyController, HotkeyDiagnostics, KeyboardProbe, PipelineBusyState,
-    ProbeVerdict, SimulatedTrigger, SyntheticFnTestReport, TriggerAction, TriggerConfig,
-    TriggerKey, TriggerStateMachine,
+    ProbeVerdict, RawKeyEvent, SimulatedTrigger, SyntheticFnTestReport, TriggerAction,
+    TriggerConfig, TriggerKey, TriggerStateMachine, append_event_log_lines,
 };
 use lexvox_inject::{InjectionConfig, TextInjector};
 use lexvox_lexicon::{LEXICON_VERSION, PostProcessor};
@@ -303,6 +303,7 @@ impl PipelineRuntime {
                 let mut meta = RuntimeMeta {
                     hotkey_status_text: hotkey.live_status().summary(),
                     hotkey_diagnostics: initial_diag,
+                    last_sm_transition: "Idle（尚未发生状态机迁移）".to_owned(),
                     last_self_test: None,
                     active_probe: None,
                     probe_verdict: None,
@@ -310,10 +311,26 @@ impl PipelineRuntime {
                     audit_generation: 0,
                     last_cache_error: None,
                 };
+                let sm_log_path = hotkey.event_log_path().map(std::path::Path::to_path_buf);
+
+                let record_sm = |meta: &mut RuntimeMeta, transition: String| {
+                    if let Some(path) = &sm_log_path {
+                        let unix_ms = SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        append_event_log_lines(
+                            path,
+                            &[format!("[{unix_ms}][SM_TRANSITION] {transition}\n")],
+                        );
+                    }
+                    meta.last_sm_transition = transition;
+                };
 
                 let mut publish = |meta: &RuntimeMeta, mut snap: PipelineSnapshot| {
                     snap.hotkey_status = meta.hotkey_status_text.clone();
                     snap.hotkey_diagnostics = meta.hotkey_diagnostics.clone();
+                    snap.last_sm_transition = meta.last_sm_transition.clone();
                     snap.last_self_test = meta.last_self_test.clone();
                     snap.probe_active = meta.active_probe.is_some();
                     snap.probe_verdict = meta.probe_verdict.clone();
@@ -496,11 +513,38 @@ impl PipelineRuntime {
 
                     // 2. 等待热键事件（短超时便于响应关闭、宽限期定时器与键盘探测倒计时）
                     let mut action = None;
+                    let mut trigger_event_desc: Option<String> = None;
                     if let Some(ev) = hotkey.recv_timeout(Duration::from_millis(20)) {
                         if let Some((probe, _, _)) = meta.active_probe.as_mut() {
                             probe.feed(&ev);
+                            record_sm(
+                                &mut meta,
+                                format!("Idle -> Idle（键盘探测拦截：{}）", describe_raw_event(ev)),
+                            );
                         } else {
+                            let ev_desc = describe_raw_event(ev);
                             action = sm.on_event(ev, PipelineBusyState::Idle);
+                            match action {
+                                Some(TriggerAction::StartListening) => {
+                                    trigger_event_desc = Some(ev_desc.clone());
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Idle -> RequestStartListening（事件：{ev_desc}）"),
+                                    );
+                                }
+                                Some(other) => {
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Idle -> {other:?}（事件：{ev_desc}）"),
+                                    );
+                                }
+                                None => {
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Idle -> Idle（忽略/防抖/冷却或非触发松开：{ev_desc}）"),
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -539,7 +583,11 @@ impl PipelineRuntime {
                     }
                     let start_ms = epoch.elapsed().as_millis() as u64;
 
-                    if coord.start_listening(start_ms).is_err() {
+                    if let Err(err) = coord.start_listening(start_ms) {
+                        record_sm(
+                            &mut meta,
+                            format!("Idle -> Error（启动会话失败：{err}）"),
+                        );
                         sm.reset_to_idle(start_ms);
                         let mut snap = coord.snapshot();
                         apply_queue_and_dispatch_state(
@@ -557,6 +605,10 @@ impl PipelineRuntime {
                     let mut stream = match source.start() {
                         Ok(s) => s,
                         Err(err) => {
+                            record_sm(
+                                &mut meta,
+                                format!("Idle -> Error（音频源启动失败：{err}）"),
+                            );
                             coord.report_error(err.to_string());
                             sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
                             let mut snap = coord.snapshot();
@@ -570,6 +622,15 @@ impl PipelineRuntime {
                             continue;
                         }
                     };
+
+                    record_sm(
+                        &mut meta,
+                        format!(
+                            "Idle -> Listening（已开录，触发：{}，音频源：{}）",
+                            trigger_event_desc.as_deref().unwrap_or("Trigger"),
+                            source.device_name()
+                        ),
+                    );
 
                     {
                         let mut snap = coord.snapshot();
@@ -654,14 +715,34 @@ impl PipelineRuntime {
                         }
 
                         while let Some(ev) = hotkey.try_recv() {
+                            let ev_desc = describe_raw_event(ev);
                             match sm.on_event(ev, PipelineBusyState::Listening) {
                                 Some(TriggerAction::StopListening) => {
                                     stop_reason = Some(FinalizeReason::ManualStop);
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Listening -> Processing（手动停录：{ev_desc}）"),
+                                    );
                                 }
                                 Some(TriggerAction::CancelListening) => {
                                     cancelled = true;
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Listening -> Idle（Esc 取消：{ev_desc}）"),
+                                    );
                                 }
-                                _ => {}
+                                _ => {
+                                    if sm.is_toggle_locked()
+                                        && matches!(ev, RawKeyEvent::TriggerUp { .. })
+                                    {
+                                        record_sm(
+                                            &mut meta,
+                                            format!(
+                                                "Listening(Locked)（短按进入锁定录音，再按一次停止：{ev_desc}）"
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                         if stop_reason.is_none() && !cancelled {
@@ -670,6 +751,11 @@ impl PipelineRuntime {
                                 == Some(TriggerAction::StopListening)
                             {
                                 stop_reason = Some(FinalizeReason::ManualStop);
+                                record_sm(
+                                    &mut meta,
+                                    "Listening -> Processing（长按松手宽限期 50ms 到期停录）"
+                                        .to_owned(),
+                                );
                             }
                         }
 
@@ -826,12 +912,24 @@ impl PipelineRuntime {
 struct RuntimeMeta {
     hotkey_status_text: String,
     hotkey_diagnostics: HotkeyDiagnostics,
+    last_sm_transition: String,
     last_self_test: Option<SyntheticFnTestReport>,
     active_probe: Option<(KeyboardProbe, u64, u64)>,
     probe_verdict: Option<ProbeVerdict>,
     cache_generation: u64,
     audit_generation: u64,
     last_cache_error: Option<String>,
+}
+
+fn describe_raw_event(ev: RawKeyEvent) -> String {
+    match ev {
+        RawKeyEvent::TriggerDown { key, at_ms } => format!("TriggerDown({}) @{at_ms}ms", key.label()),
+        RawKeyEvent::TriggerUp { key, at_ms } => format!("TriggerUp({}) @{at_ms}ms", key.label()),
+        RawKeyEvent::CancelDown { at_ms } => format!("CancelDown(Esc) @{at_ms}ms"),
+        RawKeyEvent::FunctionKeyObserved { f_num, at_ms } => {
+            format!("FunctionKeyObserved(F{f_num}) @{at_ms}ms")
+        }
+    }
 }
 
 fn flush_audio_cache(

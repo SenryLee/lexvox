@@ -1,4 +1,4 @@
-//! 跨平台可单测的 macOS `CGEvent` 键盘事件解码器（覆盖 Fn / Globe、FnLock 反转、Option+Space、Esc、F1–F12）。
+//! 跨平台可单测的 macOS `CGEvent` 键盘事件解码器（覆盖 Fn / Globe、FnLock 反转、Option+Space、Right Option、Esc、F1–F12）。
 //!
 //! 本模块无平台 FFI 依赖，供 `macos.rs` 回调实时调用，亦可在 macOS / Windows 交叉检查与单元测试中确定性验证。
 
@@ -7,12 +7,16 @@ use crate::{RawKeyEvent, TriggerKey};
 pub const MAC_EVENT_KEY_DOWN: u32 = 10;
 pub const MAC_EVENT_KEY_UP: u32 = 11;
 pub const MAC_EVENT_FLAGS_CHANGED: u32 = 12;
+pub const MAC_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+pub const MAC_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 pub const MAC_FLAG_ALTERNATE: u64 = 0x0008_0000;
 pub const MAC_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 pub const MAC_KEYCODE_SPACE: i64 = 49;
 pub const MAC_KEYCODE_ESCAPE: i64 = 53;
+/// Apple 标准右侧 Option 键码（`kVK_RightOption = 0x3D`）。
+pub const MAC_KEYCODE_RIGHT_OPTION: i64 = 61;
 /// Apple 标准 Fn 键码（`kVK_Function = 0x3F`）。
 pub const MAC_KEYCODE_FN: i64 = 63;
 /// 部分新款 Apple 键盘 / Globe 键码。
@@ -20,6 +24,17 @@ pub const MAC_KEYCODE_GLOBE: i64 = 179;
 
 pub fn is_mac_fn_keycode(keycode: i64) -> bool {
     keycode == MAC_KEYCODE_FN || keycode == MAC_KEYCODE_GLOBE
+}
+
+pub fn mac_event_type_name(event_type: u32) -> &'static str {
+    match event_type {
+        MAC_EVENT_KEY_DOWN => "KeyDown",
+        MAC_EVENT_KEY_UP => "KeyUp",
+        MAC_EVENT_FLAGS_CHANGED => "FlagsChanged",
+        MAC_EVENT_TAP_DISABLED_BY_TIMEOUT => "TapDisabledByTimeout",
+        MAC_EVENT_TAP_DISABLED_BY_USER_INPUT => "TapDisabledByUserInput",
+        _ => "Other",
+    }
 }
 
 pub fn macos_f_key_number(keycode: i64) -> Option<u8> {
@@ -48,7 +63,7 @@ pub struct DecodedMacEvent {
     pub fn_lock_inverted: bool,
 }
 
-/// macOS `CGEvent` 解码状态机：兼容普通 Fn 与 FnLock 反转态，防止方向键误触与卡键。
+/// macOS `CGEvent` 解码状态机：兼容普通 Fn、FnLock 反转态、Right Option 与 Option+Space，防止方向键误触与卡键。
 #[derive(Clone, Debug)]
 pub struct MacKeyDecoder {
     primary: TriggerKey,
@@ -58,6 +73,7 @@ pub struct MacKeyDecoder {
     /// - `false`：正常模式（按下时 SecondaryFn 0→1，松开时 1→0）；
     /// - `true`：FnLock 反转模式（按下时 SecondaryFn 1→0，松开时 0→1）。
     baseline_secondary_fn: bool,
+    right_opt_pressed: bool,
     opt_space_pressed: bool,
 }
 
@@ -68,6 +84,7 @@ impl MacKeyDecoder {
             fallback,
             fn_pressed: false,
             baseline_secondary_fn: false,
+            right_opt_pressed: false,
             opt_space_pressed: false,
         }
     }
@@ -153,6 +170,32 @@ impl MacKeyDecoder {
                         "FlagsChanged kc={keycode} secFn={} ({mode_tag}) → 松开 Fn / Globe",
                         u8::from(sec_fn)
                     ),
+                    fn_lock_inverted: self.baseline_secondary_fn,
+                });
+            }
+        }
+
+        // Right Option（keycode 61，标准 HID 单键修饰，不受 Globe 面板拦截）
+        if self.listens_to(TriggerKey::MacRightOption) {
+            let alt_now = (flags & MAC_FLAG_ALTERNATE) != 0;
+            if !self.right_opt_pressed && keycode == MAC_KEYCODE_RIGHT_OPTION && alt_now {
+                self.right_opt_pressed = true;
+                return Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerDown {
+                        key: TriggerKey::MacRightOption,
+                        at_ms,
+                    },
+                    summary: format!("FlagsChanged kc={keycode} alt=1 → 按下 Right Option"),
+                    fn_lock_inverted: self.baseline_secondary_fn,
+                });
+            } else if self.right_opt_pressed && !alt_now {
+                self.right_opt_pressed = false;
+                return Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerUp {
+                        key: TriggerKey::MacRightOption,
+                        at_ms,
+                    },
+                    summary: format!("FlagsChanged kc={keycode} alt=0 → 松开 Right Option"),
                     fn_lock_inverted: self.baseline_secondary_fn,
                 });
             }

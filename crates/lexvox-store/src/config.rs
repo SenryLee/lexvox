@@ -14,6 +14,7 @@ pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
 pub enum TriggerKeySetting {
     MacFn,
     MacOptionSpace,
+    MacRightOption,
     WinRightCtrl,
     WinCtrlSpace,
 }
@@ -39,6 +40,7 @@ impl TriggerKeySetting {
         match self {
             Self::MacFn => "Fn / Globe",
             Self::MacOptionSpace => "Option + Space",
+            Self::MacRightOption => "Right Option",
             Self::WinRightCtrl => "Right Ctrl",
             Self::WinCtrlSpace => "Ctrl + Space",
         }
