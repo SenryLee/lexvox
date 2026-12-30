@@ -2,12 +2,15 @@ use crate::{
     queue::{FinalizeReason, PendingCommitQueue},
     vad::{EndpointDetector, EndpointSignal, VadConfig},
 };
-use lexvox_asr::{AsrEvent, AsrModel, AsrSession, DEFAULT_BEAM, SessionOptions, Word, join_words};
+use lexvox_asr::{AsrEvent, AsrModel, AsrSession, SessionOptions, Word, join_words};
 use lexvox_audio::{AudioFrame, AudioRingBuffer, TARGET_SAMPLE_RATE};
 use lexvox_hotkey::{HotkeyDiagnostics, ProbeVerdict, SyntheticFnTestReport};
 use lexvox_lexicon::PostProcessor;
 use lexvox_store::AuditRecord;
 use std::{error::Error, fmt, sync::Arc};
+
+/// 0.1.4 精度优化后的默认二遍定稿解码 beam 宽度（对照实测：较 beam=4 再降 0.40% CER，RTF 仅 0.082 << 0.30）。
+pub const DEFAULT_PIPELINE_BEAM: usize = 8;
 
 /// 单次录音软上限默认 120 秒（spec §0.1 / §8.1，V4 接入设置页 10–600 秒可调）。
 pub const SOFT_DURATION_LIMIT_SECS: u64 = 120;
@@ -62,7 +65,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             lang: "zh-Hans".to_owned(),
-            beam: DEFAULT_BEAM,
+            beam: DEFAULT_PIPELINE_BEAM,
             low_cpu: true,
             soft_limit_ms: SOFT_DURATION_LIMIT_SECS * 1000,
             warning_window_ms: SOFT_LIMIT_WARNING_SECS * 1000,
@@ -161,6 +164,14 @@ pub struct PipelineSnapshot {
     pub audit_generation: u64,
     /// 最近一次录音缓存落盘错误（若非空供缓存页提示）。
     pub last_cache_error: Option<String>,
+    /// 开始聆听时捕获的目标进程与聚焦编辑区摘要（供设置页诊断留痕）。
+    pub captured_target_summary: String,
+    /// 当前会话已流式写入目标框的在途区间文本。
+    pub streaming_inserted_text: String,
+    /// 本次会话已执行的区间内差量修订次数。
+    pub streaming_revision_count: u64,
+    /// 中途切窗 / 移动光标 / 手动编辑导致安全停手时的提示。
+    pub stream_guard_notice: Option<String>,
 }
 
 /// 纯同步确定性听写协调器：可直接用真实 `TinyAsrModel` 或测试 Mock 模型驱动，无需线程或真等 120 秒。
@@ -300,6 +311,10 @@ impl<'m> DictationCoordinator<'m> {
             cache_generation: 0,
             audit_generation: 0,
             last_cache_error: None,
+            captured_target_summary: String::new(),
+            streaming_inserted_text: String::new(),
+            streaming_revision_count: 0,
+            stream_guard_notice: None,
         }
     }
 

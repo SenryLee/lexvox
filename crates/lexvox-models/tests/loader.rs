@@ -408,5 +408,49 @@ fn tampered_builtin_file_is_rejected_with_checksum_mismatch() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].builtin);
     assert_eq!(rows[0].status, Status::Rejected(ChecksumMismatch));
+    assert!(
+        rows[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains(WEIGHT),
+        "校验失败详情必须包含具体文件名：{:?}",
+        rows[0].detail
+    );
     assert!(preferred(&rows, ID).is_none());
+}
+
+#[test]
+fn switch_detailed_reports_exact_load_and_smoke_error_details() {
+    let (_tmp, dirs, _user) = fixture();
+    let slot = ModelSlot::new();
+    let rows = Scanner::new(dirs).rescan();
+    let Status::Ready(pkg) = &rows[0].status else {
+        panic!();
+    };
+    let err = slot
+        .switch_detailed(
+            pkg,
+            |_| Err("解压模型文件 zh.tzf.gz 失败：unexpected EOF".to_owned()),
+            |_: &(), _, _| Ok(()),
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.0, LoadFailed);
+    assert!(err.1.contains("zh.tzf.gz"));
+
+    let smoke_err = slot
+        .switch_detailed(
+            pkg,
+            |_| Ok(()),
+            |_, lang, _| Err(format!("语种 {lang} 会话创建失败")),
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(smoke_err.0, SmokeFailed);
+    assert!(smoke_err.1.contains("zh-Hans"));
 }

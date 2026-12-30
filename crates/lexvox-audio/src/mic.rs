@@ -399,7 +399,8 @@ impl AudioSource for CpalMicSource {
                 };
 
                 let mut resampler =
-                    MonoResampler::new(in_rate, channels, TARGET_SAMPLE_RATE, FRAME_SAMPLES);
+                    MonoResampler::new(in_rate, channels, TARGET_SAMPLE_RATE, FRAME_SAMPLES)
+                        .with_agc(true);
                 let seq_cb = Arc::clone(&seq);
                 let dropped_cb = Arc::clone(&dropped);
                 let stopped_cb = Arc::clone(&stopped_thread);

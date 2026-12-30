@@ -15,7 +15,7 @@ pub use mic::{
     CpalMicSource, MicHealthStatus, MicLevelMonitor, MicLevelSnapshot, check_microphone_permission,
     classify_mic_health, list_input_devices, request_microphone_permission_blocking, rms_to_dbfs,
 };
-pub use resample::MonoResampler;
+pub use resample::{MonoResampler, StreamingAgc};
 pub use ring::AudioRingBuffer;
 pub use wav::{
     FailingAudioSource, MemoryAudioSource, WavFileSource, read_wav_mono_16k, write_pcm16_wav,
@@ -309,5 +309,27 @@ mod tests {
         assert!((rms_to_dbfs(0.0) - (-60.0)).abs() < 0.01);
         assert!((rms_to_dbfs(1.0) - 0.0).abs() < 0.01);
         assert!((rms_to_dbfs(0.1) - (-20.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn streaming_agc_boosts_quiet_speech_without_clipping_or_amplifying_silence() {
+        // 1. 轻声正弦波（幅值 0.015，类似 -36 dBFS 远场麦克风）应被拉高到可用语音电平且不削波
+        let mut agc = StreamingAgc::new();
+        let mut quiet: Vec<f32> = (0..1600)
+            .map(|i| ((i as f32 / 16_000.0) * 440.0 * TAU).sin() * 0.015 + 0.02)
+            .collect();
+        agc.process_slice_in_place(&mut quiet);
+        let (rms_after, peak_after) = compute_rms_and_peak(&quiet[800..]);
+        assert!(
+            rms_after > 0.05 && peak_after <= 1.0,
+            "轻声经流式 AGC 后应明显抬升且无硬削波：rms={rms_after}, peak={peak_after}"
+        );
+
+        // 2. 纯静音输入不得凭空产生噪声
+        let mut agc_silent = StreamingAgc::new();
+        let mut zeros = vec![0.0f32; 800];
+        agc_silent.process_slice_in_place(&mut zeros);
+        let (rms_z, peak_z) = compute_rms_and_peak(&zeros);
+        assert!(rms_z == 0.0 && peak_z == 0.0);
     }
 }

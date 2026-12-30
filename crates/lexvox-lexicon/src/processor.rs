@@ -30,6 +30,7 @@ const COMMON_DAILY_TWO_CHAR_WORDS: &[&str] = &[
     "研究", "讨论", "沟通", "联系", "合作", "管理", "控制", "检查", "同意", "反对", "支持",
     "处理", "决定", "选择", "准备", "完成", "增加", "减少", "改变", "保持", "存在", "发生",
     "出现", "属于", "包含", "作为", "称为", "个人", "单位", "部门", "组织", "机构", "人员",
+    "发展", "建设", "基础", "设施", "十日", "五日", "三日", "七日", "十五", "三十",
 ];
 
 /// 中文功能词/边界助词，用于判定 2 字词与英文别名串是否处于合法整词边界。
@@ -584,6 +585,9 @@ impl PostProcessor {
                 }
 
                 // 候选源 D：内置 23,762 法律词库拼音同音/近音匹配
+                let splits_daily_word =
+                    spans_splits_protected_word(before, span, after, &self.daily_protected);
+                let has_numeral_unit = span_contains_numeral_unit(span);
                 for pk in &span_plain_keys {
                     for cand in self.lexicon.lookup_plain_pinyin(pk) {
                         if let Some((score, kind, reason)) = score_builtin_candidate(
@@ -595,6 +599,8 @@ impl PostProcessor {
                             has_legal_context,
                             self.config.short_word_protection,
                             false,
+                            splits_daily_word,
+                            has_numeral_unit,
                         ) {
                             consider(cand.term.clone(), kind, score, reason);
                         }
@@ -611,6 +617,8 @@ impl PostProcessor {
                                 has_legal_context,
                                 self.config.short_word_protection,
                                 true,
+                                splits_daily_word,
+                                has_numeral_unit,
                             ) {
                                 consider(cand.term.clone(), kind, score, reason);
                             }
@@ -667,6 +675,8 @@ fn score_builtin_candidate(
     has_legal_context: bool,
     short_word_protection: bool,
     fuzzy_only: bool,
+    splits_daily_word: bool,
+    has_numeral_unit: bool,
 ) -> Option<(f32, EditKind, String)> {
     let pm = compare_hanzi_phonetics(span, &cand.term);
     if fuzzy_only {
@@ -680,6 +690,15 @@ fn score_builtin_candidate(
     let len = cand.char_len as usize;
     // 内置词库的普通 2 字词非法定清洗规则不做激进替换，严防日常同音短词误伤
     if len <= 2 && short_word_protection && !cand.is_statutory_canon {
+        return None;
+    }
+    // 防止异调 3 字跨词撕裂常见日常词（如「建设发展」被「建设法」撕裂为「建设法展」）
+    // 或覆盖中文数词+量词结构（如「起十日内」被「起始日」误改为「起始日内」）
+    if len <= 3
+        && pm < PhoneticMatch::ExactToned
+        && !cand.is_statutory_canon
+        && (splits_daily_word || has_numeral_unit)
+    {
         return None;
     }
     // 近音匹配要求至少 3 字且有明确字符重合（至少 1 个字相同），防止无关系词误纠
@@ -727,6 +746,9 @@ fn score_builtin_candidate(
         if in_sentence_sector {
             score += 0.08;
         }
+    } else if len == 3 && pm == PhoneticMatch::ExactPlain && !cand.is_statutory_canon {
+        // 无任何法律上下文锚点时，异调 3 字词降权，避免日常非法律句被综合词表误改
+        score -= 0.12;
     }
 
     // 3 字及以上完全同音且共享至少 1 个汉字（如「违约今」→「违约金」、「诉讼实效」→「诉讼时效」）额外加置信
@@ -765,6 +787,43 @@ fn score_builtin_candidate(
         len
     );
     Some((score.min(0.97), kind, reason))
+}
+
+/// 检查候选跨度的左右边界是否把一个高频 2 字日常词从中间撕开（例如 `建设发|展` 撕裂 `发展`）。
+fn spans_splits_protected_word(
+    before: &str,
+    span: &str,
+    after: &str,
+    daily_protected: &HashSet<&'static str>,
+) -> bool {
+    if let (Some(last_c), Some(next_c)) = (span.chars().last(), after.chars().next()) {
+        let mut pair = String::with_capacity(8);
+        pair.push(last_c);
+        pair.push(next_c);
+        if daily_protected.contains(pair.as_str()) {
+            return true;
+        }
+    }
+    if let (Some(prev_c), Some(first_c)) = (before.chars().last(), span.chars().next()) {
+        let mut pair = String::with_capacity(8);
+        pair.push(prev_c);
+        pair.push(first_c);
+        if daily_protected.contains(pair.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查跨度内是否含「中文数词 + 时间/金额/法条量词」组合（如「十日」「五元」「三条」），避免被异调 3 字词误吞。
+fn span_contains_numeral_unit(span: &str) -> bool {
+    let chars: Vec<char> = span.chars().collect();
+    chars.windows(2).any(|w| {
+        matches!(
+            w[0],
+            '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千' | '万'
+        ) && matches!(w[1], '日' | '天' | '月' | '年' | '元' | '条' | '款' | '项')
+    })
 }
 
 fn has_valid_cjk_word_boundary(before: &str, after: &str) -> bool {

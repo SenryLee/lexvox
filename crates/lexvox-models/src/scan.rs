@@ -71,6 +71,8 @@ pub struct Row {
     pub path: PathBuf,
     pub builtin: bool,
     pub status: Status,
+    /// 当 `status` 为 `Status::Rejected(_)` 时，记录失败步骤与具体文件名（供设置页与浮窗诊断展示）。
+    pub detail: Option<String>,
 }
 
 /// 用户包优先，拒绝或等待中的包不遮挡内置回退项。
@@ -88,6 +90,7 @@ struct Observation {
     snapshot: Snapshot,
     since: Instant,
     status: Status,
+    detail: Option<String>,
 }
 
 pub struct Scanner {
@@ -118,8 +121,8 @@ impl Scanner {
         let mut next = HashMap::new();
         let mut visit = |location: Location, builtin: bool| {
             let path = location.path().to_owned();
-            let status = match location.snapshot() {
-                Err(reason) => Status::Rejected(reason),
+            let (status, detail) = match location.snapshot() {
+                Err((reason, detail)) => (Status::Rejected(reason), Some(detail)),
                 Ok(snapshot) => {
                     let mut state = self
                         .observed
@@ -129,6 +132,7 @@ impl Scanner {
                             snapshot,
                             since: now,
                             status: Status::Waiting,
+                            detail: None,
                         });
                     if force
                         || (state.status == Status::Waiting
@@ -136,20 +140,28 @@ impl Scanner {
                                 || now.saturating_duration_since(state.since)
                                     >= Duration::from_secs(1)))
                     {
-                        state.status = match location.validate() {
-                            Ok(pkg) => Status::Ready(pkg),
-                            Err(reason) => Status::Rejected(reason),
-                        };
+                        match location.validate_detailed() {
+                            Ok(pkg) => {
+                                state.status = Status::Ready(pkg);
+                                state.detail = None;
+                            }
+                            Err((reason, detail)) => {
+                                state.status = Status::Rejected(reason);
+                                state.detail = Some(detail);
+                            }
+                        }
                     }
                     let status = state.status.clone();
+                    let detail = state.detail.clone();
                     next.insert(path.clone(), state);
-                    status
+                    (status, detail)
                 }
             };
             rows.push(Row {
                 path,
                 builtin,
                 status,
+                detail,
             });
         };
 
@@ -159,12 +171,12 @@ impl Scanner {
         }
         let templates = loose_names(builtin);
         let user = &self.dirs.user;
-        let mut read_error = false;
+        let mut read_error: Option<String> = None;
         match fs::read_dir(user) {
             Ok(entries) => {
                 for entry in entries {
                     let Ok(entry) = entry else {
-                        read_error = true;
+                        read_error = Some(format!("读取用户模型目录项失败：{}", user.display()));
                         continue;
                     };
                     let path = entry.path();
@@ -187,13 +199,14 @@ impl Scanner {
                     }
                 }
             }
-            Err(_) => read_error = true,
+            Err(e) => read_error = Some(format!("无法读取用户模型目录 {}：{e}", user.display())),
         }
-        if read_error {
+        if let Some(err_detail) = read_error {
             rows.push(Row {
                 path: user.clone(),
                 builtin: false,
                 status: Status::Rejected(Reason::MissingFile),
+                detail: Some(err_detail),
             });
         }
         self.observed = next;

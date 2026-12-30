@@ -246,3 +246,38 @@ fn user_terms_outrank_builtin_blacklist_blocks_homophone_and_bias_caps_at_32() {
     assert!(off_sel.phrases.is_empty());
     assert_eq!(off_sel.score, 0.0);
 }
+
+#[test]
+fn v014_statutory_norms_and_false_edit_guards() {
+    let proc = PostProcessor::with_builtin(vec![], vec![], LexiconConfig::default());
+
+    // 1. 误改回归防护：日常句「基础设施建设发展」与法条期日「起十日内」绝不得被异调 3 字词破坏
+    let daily = "该地区近年来基础设施建设发展迅速。";
+    assert_eq!(
+        proc.process(daily).after_polish,
+        daily,
+        "非法律日常句中的「建设发展」不得被误改为「建设法展」"
+    );
+
+    let deadline = "被告应当于本判决生效之日起十日内向原告支付违约金。";
+    let deadline_out = proc.process(deadline).after_polish;
+    assert!(
+        deadline_out.contains("起十日内"),
+        "「起十日内」不得被异调词「起始日」误改，实际输出：{deadline_out}"
+    );
+
+    // 2. 《立法技术规范》法定规范用语纠偏（仅在法律语境下触发）
+    let ruling = "当事人申请财产保全的，人民法院应当在接受申请后四十八小时内做出裁定。";
+    let ruling_out = proc.process(ruling).after_polish;
+    assert!(
+        ruling_out.contains("作出裁定"),
+        "法律语境下「做出裁定」应规范为「作出裁定」，实际输出：{ruling_out}"
+    );
+
+    let retrial = "当事人对已经发生法律效应的判决，可以向上一级人民法院申请在审。";
+    let retrial_out = proc.process(retrial).after_polish;
+    assert!(
+        retrial_out.contains("法律效力") && retrial_out.contains("申请再审"),
+        "法律语境下「法律效应/申请在审」应纠正为「法律效力/申请再审」，实际输出：{retrial_out}"
+    );
+}

@@ -77,39 +77,62 @@ fn permitted(name: &str) -> bool {
     .any(|ext| name.ends_with(ext))
 }
 
-fn check_metadata(meta: &fs::Metadata) -> Result<(), Reason> {
+fn check_metadata_detailed(path: &Path, meta: &fs::Metadata) -> Result<(), (Reason, String)> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("<unknown>");
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         // FILE_ATTRIBUTE_REPARSE_POINT 还覆盖目录联接点。
         if meta.file_attributes() & 0x400 != 0 {
-            return Err(UnsafeFile);
+            return Err((
+                UnsafeFile,
+                format!("安全检查失败：发现符号链接或目录联接点（{name}）"),
+            ));
         }
     }
     if !meta.is_file() && !meta.is_dir() {
-        return Err(UnsafeFile);
+        return Err((
+            UnsafeFile,
+            format!("安全检查失败：包含符号链接或非常规文件（{name}）"),
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-            return Err(UnsafeFile);
+            return Err((
+                UnsafeFile,
+                format!("安全检查失败：数据文件带有可执行权限位（{name}）"),
+            ));
         }
     }
     Ok(())
 }
 
-fn metadata(path: &Path) -> Result<fs::Metadata, Reason> {
-    let meta = fs::symlink_metadata(path).map_err(|_| MissingFile)?;
-    check_metadata(&meta)?;
+fn metadata_detailed(path: &Path) -> Result<fs::Metadata, (Reason, String)> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("<unknown>");
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| (MissingFile, format!("文件缺失或无法访问（{name}）：{e}")))?;
+    check_metadata_detailed(path, &meta)?;
     Ok(meta)
 }
 
-fn add_bytes(total: &mut u64, size: u64) -> Result<(), Reason> {
+fn add_bytes_detailed(total: &mut u64, size: u64, file_label: &str) -> Result<(), (Reason, String)> {
     *total = total
         .checked_add(size)
         .filter(|n| *n <= MAX_BYTES)
-        .ok_or(TooLarge)?;
+        .ok_or_else(|| {
+            (
+                TooLarge,
+                format!("体积校验失败：累计体积超过 512 MB 上限（触发文件：{file_label}）"),
+            )
+        })?;
     Ok(())
 }
 
@@ -124,7 +147,7 @@ impl Location {
     }
 
     // 只读元数据，清单之外的文件不会被打开。拒绝链接，不跟随目录逃逸。
-    pub(crate) fn snapshot(&self) -> Result<Snapshot, Reason> {
+    pub(crate) fn snapshot(&self) -> Result<Snapshot, (Reason, String)> {
         let mut total = 0;
         let mut files = Vec::new();
         let root = self.path();
@@ -132,24 +155,36 @@ impl Location {
             .follow_root_links(false)
             .sort_by_file_name()
         {
-            let entry = entry.map_err(|_| MissingFile)?;
+            let entry = entry.map_err(|e| {
+                (
+                    MissingFile,
+                    format!("目录遍历失败（{}）：{e}", root.display()),
+                )
+            })?;
             let path = entry.path();
-            let meta = metadata(path)?;
+            let meta = metadata_detailed(path)?;
             if meta.is_dir() {
                 continue;
             }
-            let name = entry.file_name().to_str().ok_or(UnsafeFile)?;
+            let name = entry.file_name().to_str().ok_or_else(|| {
+                (
+                    UnsafeFile,
+                    format!("安全检查失败：文件名包含非 UTF-8 字符（{}）", path.display()),
+                )
+            })?;
             if name != "SHA256SUMS" && name != ".DS_Store" && !permitted(name) {
-                return Err(UnsafeFile);
+                return Err((
+                    UnsafeFile,
+                    format!("安全检查失败：存在不支持或可执行文件（{name}）"),
+                ));
             }
             if path != root.join("manifest.json") {
-                add_bytes(&mut total, meta.len())?;
+                add_bytes_detailed(&mut total, meta.len(), name)?;
             }
-            files.push((
-                entry.into_path(),
-                meta.len(),
-                meta.modified().map_err(|_| MissingFile)?,
-            ));
+            let modified = meta
+                .modified()
+                .map_err(|e| (MissingFile, format!("读取修改时间失败（{name}）：{e}")))?;
+            files.push((entry.into_path(), meta.len(), modified));
         }
         if let Self::Loose { builtin, .. } = self {
             files.extend(Self::Directory(builtin.clone()).snapshot()?);
@@ -164,7 +199,7 @@ impl Location {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<Package, Reason> {
+    pub(crate) fn validate_detailed(&self) -> Result<Package, (Reason, String)> {
         self.snapshot()?;
         let root = self.manifest_dir();
         let manifest = read_manifest(root)?;
@@ -179,22 +214,49 @@ impl Location {
                 path = file.clone();
                 matched = true;
             }
-            if metadata(&path)?.len() != entry.size_bytes {
-                return Err(ChecksumMismatch);
+            let actual_len = metadata_detailed(&path)?.len();
+            if actual_len != entry.size_bytes {
+                return Err((
+                    ChecksumMismatch,
+                    format!(
+                        "文件大小校验失败（{}）：实际 {} 字节，清单声明 {} 字节",
+                        entry.path, actual_len, entry.size_bytes
+                    ),
+                ));
             }
-            let mut file = File::open(&path).map_err(|_| MissingFile)?;
+            let mut file = File::open(&path).map_err(|e| {
+                (
+                    MissingFile,
+                    format!("打开模型文件失败（{}）：{e}", entry.path),
+                )
+            })?;
             let mut hash = Sha256::new();
             let bytes = io::copy(&mut file.by_ref().take(entry.size_bytes + 1), &mut hash)
-                .map_err(|_| MissingFile)?;
-            if bytes != entry.size_bytes
-                || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&entry.sha256)
-            {
-                return Err(ChecksumMismatch);
+                .map_err(|e| {
+                    (
+                        MissingFile,
+                        format!("读取模型文件失败（{}）：{e}", entry.path),
+                    )
+                })?;
+            let actual_sha = format!("{:x}", hash.finalize());
+            if bytes != entry.size_bytes || !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+                return Err((
+                    ChecksumMismatch,
+                    format!(
+                        "SHA-256 校验失败（{}）：实际 {}…，预期 {}…",
+                        entry.path,
+                        &actual_sha[..12.min(actual_sha.len())],
+                        &entry.sha256[..12.min(entry.sha256.len())]
+                    ),
+                ));
             }
             paths.push(path);
         }
         if matches!(self, Self::Loose { .. }) && !matched {
-            return Err(ManifestInvalid);
+            return Err((
+                ManifestInvalid,
+                "散包匹配失败：文件名与内置清单中的主权重 (.tzf.gz) 不匹配".to_owned(),
+            ));
         }
         let total_bytes: u64 = manifest.files.iter().map(|e| e.size_bytes).sum();
         Ok(Package {
@@ -228,18 +290,32 @@ pub(crate) fn loose_names(builtin: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn read_manifest(root: &Path) -> Result<Manifest, Reason> {
-    metadata(root)?;
+fn read_manifest(root: &Path) -> Result<Manifest, (Reason, String)> {
+    metadata_detailed(root)?;
     let path = root.join("manifest.json");
-    let meta = metadata(&path).map_err(|e| if e == MissingFile { ManifestInvalid } else { e })?;
+    let meta = metadata_detailed(&path).map_err(|(e, detail)| {
+        if e == MissingFile {
+            (
+                ManifestInvalid,
+                "清单校验失败：目录中缺少 manifest.json".to_owned(),
+            )
+        } else {
+            (e, detail)
+        }
+    })?;
     if !meta.is_file() {
-        return Err(ManifestInvalid);
+        return Err((
+            ManifestInvalid,
+            "清单校验失败：manifest.json 不是常规文件".to_owned(),
+        ));
     }
     if meta.len() > MAX_BYTES {
-        return Err(TooLarge);
+        return Err((TooLarge, "清单校验失败：manifest.json 体积超限".to_owned()));
     }
-    let file = File::open(path).map_err(|_| ManifestInvalid)?;
-    let m: Manifest = serde_json::from_reader(BufReader::new(file)).map_err(|_| ManifestInvalid)?;
+    let file = File::open(&path)
+        .map_err(|e| (ManifestInvalid, format!("打开 manifest.json 失败：{e}")))?;
+    let m: Manifest = serde_json::from_reader(BufReader::new(file))
+        .map_err(|e| (ManifestInvalid, format!("解析 manifest.json 失败：{e}")))?;
     if m.id.is_empty()
         || !m
             .id
@@ -260,7 +336,11 @@ fn read_manifest(root: &Path) -> Result<Manifest, Reason> {
         || m.languages.iter().any(|s| s.trim().is_empty())
         || m.files.is_empty()
     {
-        return Err(ManifestInvalid);
+        return Err((
+            ManifestInvalid,
+            "清单校验失败（manifest.json）：必填字段缺失或格式无效（id/languages/default_lang/files）"
+                .to_owned(),
+        ));
     }
     let mut seen = HashSet::new();
     let mut total = 0;
@@ -275,23 +355,46 @@ fn read_manifest(root: &Path) -> Result<Manifest, Reason> {
             || entry.sha256.len() != 64
             || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err(ManifestInvalid);
+            return Err((
+                ManifestInvalid,
+                format!("清单校验失败（manifest.json）：文件项路径或 sha256 格式非法（{name}）"),
+            ));
         }
         if !permitted(name) {
-            return Err(UnsafeFile);
+            return Err((
+                UnsafeFile,
+                format!("安全检查失败（manifest.json）：声明了不允许的扩展名（{name}）"),
+            ));
         }
-        add_bytes(&mut total, entry.size_bytes)?;
+        add_bytes_detailed(&mut total, entry.size_bytes, name)?;
     }
     if m.engine != "tinyasr" {
-        return Err(UnknownEngine);
+        return Err((
+            UnknownEngine,
+            format!(
+                "引擎不适配（manifest.json）：engine={}（当前仅支持 tinyasr）",
+                m.engine
+            ),
+        ));
     }
     // semver 默认使用逗号，定稿示例使用空格分隔比较式。
     let range = &m.engine_version_range;
     let req = VersionReq::parse(range)
         .or_else(|_| VersionReq::parse(&range.split_whitespace().collect::<Vec<_>>().join(", ")))
-        .map_err(|_| ManifestInvalid)?;
+        .map_err(|_| {
+            (
+                ManifestInvalid,
+                format!("清单校验失败（manifest.json）：engine_version_range 无法解析（{range}）"),
+            )
+        })?;
     if !req.matches(&ENGINE_VERSION) {
-        return Err(IncompatVersion);
+        return Err((
+            IncompatVersion,
+            format!(
+                "引擎版本不兼容（manifest.json）：要求 {range}，当前运行时为 TinyASR v{}",
+                ENGINE_VERSION.major
+            ),
+        ));
     }
     Ok(m)
 }

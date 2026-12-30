@@ -94,6 +94,13 @@ pub enum PipelineCommand {
     ClearAuditHistory,
     /// 删除单条审计历史。
     DeleteAuditRecord(u64),
+    /// 同步模型扫描/加载进度与真实失败原因（消除冷启动瞬时误报「请放置模型包」，加载成功后自动清错）。
+    SetModelLoadingStatus {
+        loading: bool,
+        failure_detail: Option<String>,
+    },
+    /// 关闭浮窗出错/完成提示并回到待机（不丢弃审计历史与诊断留痕）。
+    DismissError,
     /// 关闭后台线程。
     Shutdown,
 }
@@ -203,6 +210,17 @@ impl PipelineHandle {
         let _ = self.cmd_tx.send(PipelineCommand::DeleteAuditRecord(id));
     }
 
+    pub fn set_model_loading_status(&self, loading: bool, failure_detail: Option<String>) {
+        let _ = self.cmd_tx.send(PipelineCommand::SetModelLoadingStatus {
+            loading,
+            failure_detail,
+        });
+    }
+
+    pub fn dismiss_error(&self) {
+        let _ = self.cmd_tx.send(PipelineCommand::DismissError);
+    }
+
     pub fn shutdown(mut self) {
         let _ = self.cmd_tx.send(PipelineCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
@@ -310,6 +328,8 @@ impl PipelineRuntime {
                     cache_generation: 0,
                     audit_generation: 0,
                     last_cache_error: None,
+                    model_loading: false,
+                    model_failure_detail: None,
                 };
                 let sm_log_path = hotkey.event_log_path().map(std::path::Path::to_path_buf);
 
@@ -475,6 +495,44 @@ impl PipelineRuntime {
                                 meta.audit_generation = meta.audit_generation.wrapping_add(1);
                                 need_publish_idle = true;
                             }
+                            PipelineCommand::SetModelLoadingStatus {
+                                loading,
+                                failure_detail,
+                            } => {
+                                meta.model_loading = loading;
+                                meta.model_failure_detail = failure_detail;
+                                // 模型加载成功后自动清除冷启动残留的无模型错误态，绝不卡死在错误浮窗
+                                if !loading && model_slot.current().is_some() {
+                                    let mut snap =
+                                        snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    if snap.phase == PipelinePhase::Error
+                                        && snap
+                                            .error_message
+                                            .as_deref()
+                                            .is_some_and(|m| m.contains("模型"))
+                                    {
+                                        snap.phase = PipelinePhase::Idle;
+                                        snap.error_message = None;
+                                        publish(&meta, snap);
+                                    }
+                                }
+                            }
+                            PipelineCommand::DismissError => {
+                                if let Some(disp) = dispatcher.as_mut() {
+                                    disp.clear_last_error();
+                                }
+                                let mut snap =
+                                    snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                if matches!(snap.phase, PipelinePhase::Error | PipelinePhase::Done)
+                                {
+                                    snap.phase = PipelinePhase::Idle;
+                                }
+                                snap.error_message = None;
+                                snap.last_injection_error = None;
+                                snap.stream_guard_notice = None;
+                                snap.display_mode = PreviewDisplayMode::Empty;
+                                publish(&meta, snap);
+                            }
                             PipelineCommand::Shutdown => shutdown = true,
                         }
                     }
@@ -573,8 +631,48 @@ impl PipelineRuntime {
                         continue;
                     }
 
-                    // 3. 拿到当前活动模型句柄（录音期间持有 Arc，不阻断停录后的热切换）
-                    let active = model_slot.current();
+                    // 3. 拿到当前活动模型句柄（若冷启动模型仍在后台加载，短暂等待至多 4 秒无缝衔接，杜绝瞬时误报无模型）
+                    let mut active = model_slot.current();
+                    if active.is_none() && meta.model_loading {
+                        record_sm(
+                            &mut meta,
+                            "Idle -> WaitingModelLoad（内置/活动模型正在后台加载，等待就绪后自动开录）"
+                                .to_owned(),
+                        );
+                        let wait_deadline = Instant::now() + Duration::from_secs(4);
+                        while active.is_none()
+                            && meta.model_loading
+                            && Instant::now() < wait_deadline
+                        {
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                match cmd {
+                                    PipelineCommand::SetModelLoadingStatus {
+                                        loading,
+                                        failure_detail,
+                                    } => {
+                                        meta.model_loading = loading;
+                                        meta.model_failure_detail = failure_detail;
+                                    }
+                                    PipelineCommand::Shutdown => {
+                                        shutdown = true;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if shutdown {
+                                break;
+                            }
+                            active = model_slot.current();
+                            if active.is_none() {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }
+                        if shutdown {
+                            break;
+                        }
+                    }
+
                     let model_ref: Option<&dyn AsrModel> =
                         active.as_ref().map(|a| a.model.as_ref());
                     let mut coord = DictationCoordinator::new(model_ref, pipeline_cfg.clone());
@@ -584,9 +682,21 @@ impl PipelineRuntime {
                     let start_ms = epoch.elapsed().as_millis() as u64;
 
                     if let Err(err) = coord.start_listening(start_ms) {
+                        let detailed_err = if err == crate::PipelineError::NoActiveModel {
+                            if meta.model_loading {
+                                "识别模型仍在后台加载/校验中，请稍候 1 秒再按触发键。".to_owned()
+                            } else if let Some(real_cause) = &meta.model_failure_detail {
+                                format!("识别模型未能加载：{real_cause}")
+                            } else {
+                                err.to_string()
+                            }
+                        } else {
+                            err.to_string()
+                        };
+                        coord.report_error(detailed_err.clone());
                         record_sm(
                             &mut meta,
-                            format!("Idle -> Error（启动会话失败：{err}）"),
+                            format!("Idle -> Error（启动会话失败：{detailed_err}）"),
                         );
                         sm.reset_to_idle(start_ms);
                         let mut snap = coord.snapshot();
@@ -598,6 +708,38 @@ impl PipelineRuntime {
                         );
                         publish(&meta, snap);
                         continue;
+                    }
+
+                    // 3.5 开始聆听瞬间捕获目标应用与编辑区焦点（2026-12-30 流式直入规范）；
+                    //     遇密码框或终端立即给出明确提示而不盲录。
+                    if let Some(disp) = dispatcher.as_mut() {
+                        match disp.begin_streaming_session() {
+                            Ok(target_opt) => {
+                                if let Some(t) = target_opt {
+                                    record_sm(
+                                        &mut meta,
+                                        format!("CaptureTarget {}", t.short_summary()),
+                                    );
+                                }
+                            }
+                            Err(target_err) => {
+                                record_sm(
+                                    &mut meta,
+                                    format!("Idle -> Error（目标窗口拒绝注入：{target_err}）"),
+                                );
+                                coord.report_error(target_err);
+                                sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
+                                let mut snap = coord.snapshot();
+                                apply_queue_and_dispatch_state(
+                                    &mut snap,
+                                    &pending_queue,
+                                    dispatcher.as_ref(),
+                                    false,
+                                );
+                                publish(&meta, snap);
+                                continue;
+                            }
+                        }
                     }
 
                     // 4. 启动音频采集源
@@ -707,7 +849,9 @@ impl PipelineRuntime {
                                 | PipelineCommand::UpdateTriggerKeys { .. }
                                 | PipelineCommand::StartKeyboardProbe { .. }
                                 | PipelineCommand::CancelKeyboardProbe
-                                | PipelineCommand::RunSyntheticFnSelfTest { .. } => {}
+                                | PipelineCommand::RunSyntheticFnSelfTest { .. }
+                                | PipelineCommand::SetModelLoadingStatus { .. }
+                                | PipelineCommand::DismissError => {}
                             }
                         }
                         if shutdown {
@@ -770,13 +914,27 @@ impl PipelineRuntime {
                                 }
                                 let now_ms = epoch.elapsed().as_millis() as u64;
                                 let outcome = coord.push_frame(&frame, now_ms);
-                                let drained = transfer_commits_and_drain(
+                                let drained = transfer_commits_and_finalize(
                                     coord.queue_mut(),
                                     &mut pending_queue,
                                     dispatcher.as_mut(),
                                 );
                                 if drained {
                                     meta.audit_generation = meta.audit_generation.wrapping_add(1);
+                                }
+                                let mut snap = coord.snapshot();
+                                // 流式 partial 增量直入当前聚焦输入框光标处（仅 Keystroke 模式，区间内安全修订）
+                                if !snap.preview_text.is_empty()
+                                    && let Some(disp) = dispatcher.as_mut()
+                                    && let Err(stream_err) =
+                                        disp.sync_streaming_partial(&snap.preview_text)
+                                {
+                                    record_sm(
+                                        &mut meta,
+                                        format!("Listening -> Error（流式注入失败：{stream_err}）"),
+                                    );
+                                    coord.report_error(stream_err);
+                                    snap = coord.snapshot();
                                 }
                                 if matches!(outcome, StepOutcome::RolledOver { .. })
                                     && cache_cfg.enabled
@@ -790,8 +948,8 @@ impl PipelineRuntime {
                                         &mut meta.last_cache_error,
                                     );
                                 }
-                                let mut snap = coord.snapshot();
-                                let still_active = outcome != StepOutcome::Stopped;
+                                let still_active =
+                                    outcome != StepOutcome::Stopped && coord.phase() == PipelinePhase::Listening;
                                 apply_queue_and_dispatch_state(
                                     &mut snap,
                                     &pending_queue,
@@ -799,7 +957,10 @@ impl PipelineRuntime {
                                     still_active,
                                 );
                                 publish(&meta, snap);
-                                if outcome == StepOutcome::Stopped {
+                                if !still_active {
+                                    if let Some(disp) = dispatcher.as_mut() {
+                                        disp.end_streaming_session();
+                                    }
                                     sm.reset_to_idle(now_ms);
                                     if cache_cfg.enabled && !cached_samples.is_empty() {
                                         flush_audio_cache(
@@ -839,6 +1000,9 @@ impl PipelineRuntime {
 
                     if cancelled {
                         cached_samples.clear();
+                        if let Some(disp) = dispatcher.as_mut() {
+                            disp.cancel_streaming_open_span();
+                        }
                         coord.cancel_listening();
                         sm.reset_to_idle(epoch.elapsed().as_millis() as u64);
                         let mut snap = coord.snapshot();
@@ -862,7 +1026,7 @@ impl PipelineRuntime {
                         publish(&meta, proc_snap);
 
                         coord.stop_listening(reason, now_ms);
-                        let drained = transfer_commits_and_drain(
+                        let drained = transfer_commits_and_finalize(
                             coord.queue_mut(),
                             &mut pending_queue,
                             dispatcher.as_mut(),
@@ -887,10 +1051,15 @@ impl PipelineRuntime {
                             dispatcher.as_ref(),
                             false,
                         );
+                        if let Some(disp) = dispatcher.as_mut() {
+                            disp.end_streaming_session();
+                        }
                         drop(coord);
                         drop(active);
                         release_transient_heap();
                         publish(&meta, final_snap);
+                    } else if let Some(disp) = dispatcher.as_mut() {
+                        disp.end_streaming_session();
                     }
 
                     if shutdown {
@@ -919,6 +1088,8 @@ struct RuntimeMeta {
     cache_generation: u64,
     audit_generation: u64,
     last_cache_error: Option<String>,
+    model_loading: bool,
+    model_failure_detail: Option<String>,
 }
 
 fn describe_raw_event(ev: RawKeyEvent) -> String {
@@ -969,7 +1140,7 @@ fn release_transient_heap() {
     }
 }
 
-fn transfer_commits_and_drain(
+fn transfer_commits_and_finalize(
     src: &mut PendingCommitQueue,
     dst: &mut PendingCommitQueue,
     dispatcher: Option<&mut InjectionDispatcher>,
@@ -982,7 +1153,7 @@ fn transfer_commits_and_drain(
     if let Some(disp) = dispatcher
         && !dst.is_empty()
     {
-        let summary = disp.drain_queue(dst);
+        let summary = disp.finalize_streaming_commits(dst);
         return moved || summary.injected > 0 || summary.failed_error.is_some();
     }
     moved
@@ -1006,6 +1177,10 @@ fn apply_queue_and_dispatch_state(
         snap.last_injected_text = disp.last_injected_text().to_owned();
         snap.last_injection_error = disp.last_error().map(str::to_owned);
         snap.latest_audit = disp.latest_audit().cloned();
+        snap.captured_target_summary = disp.captured_target_summary();
+        snap.streaming_inserted_text = disp.streaming_inserted_text().to_owned();
+        snap.streaming_revision_count = disp.streaming_revision_count();
+        snap.stream_guard_notice = disp.last_guard_notice().map(str::to_owned);
     }
 
     if !snap.preview_text.is_empty() {
