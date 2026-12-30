@@ -3,7 +3,7 @@
 //! Windows 全局低级键盘钩子（`WH_KEYBOARD_LL`）实现骨架：监听默认 `Right Ctrl`、备用 `Ctrl+Space` 与 `Esc`。
 //! 本棒在 macOS 下经 `x86_64-pc-windows-msvc` 交叉编译检查，真机按键验证留待 Windows 实测。
 
-use crate::{HotkeyBackendStatus, PlatformGuard, RawKeyEvent, TriggerKey};
+use crate::{HotkeyBackendStatus, HotkeyDiagnostics, PlatformGuard, RawKeyEvent, TriggerKey};
 use std::{
     ffi::c_void,
     sync::{
@@ -185,7 +185,17 @@ pub fn start_listener(
     tx: mpsc::Sender<RawKeyEvent>,
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
+    diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
 ) -> (HotkeyBackendStatus, Option<Box<dyn PlatformGuard>>) {
+    if let Ok(mut d) = diagnostics.lock() {
+        d.primary_key = primary;
+        d.fallback_key = fallback;
+        d.simulated_only = false;
+        d.tap_created = false;
+        d.tap_running = false;
+        d.tap_enabled = false;
+        d.last_error = None;
+    }
     let lock = HOOK_STATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(HookState {
@@ -201,6 +211,7 @@ pub fn start_listener(
     let thread_id = Arc::new(AtomicU32::new(0));
     let thread_id_bg = Arc::clone(&thread_id);
     let stop_bg = Arc::clone(&stop_flag);
+    let diag_bg = Arc::clone(&diagnostics);
 
     let spawn_res = thread::Builder::new()
         .name("lexvox-win-hotkey".into())
@@ -211,8 +222,19 @@ pub fn start_listener(
                 SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, std::ptr::null_mut(), 0)
             };
             if hook.is_null() {
-                let _ = init_tx.send(Err("SetWindowsHookExW(WH_KEYBOARD_LL) 注册失败。".into()));
+                let msg = "SetWindowsHookExW(WH_KEYBOARD_LL) 注册失败。".to_owned();
+                if let Ok(mut d) = diag_bg.lock() {
+                    d.last_error = Some(msg.clone());
+                }
+                let _ = init_tx.send(Err(msg));
                 return;
+            }
+            if let Ok(mut d) = diag_bg.lock() {
+                d.tap_created = true;
+                d.tap_running = true;
+                d.tap_enabled = true;
+                d.permission_granted = true;
+                d.last_error = None;
             }
             let _ = init_tx.send(Ok(()));
 
@@ -229,6 +251,10 @@ pub fn start_listener(
                 if res <= 0 {
                     break;
                 }
+            }
+            if let Ok(mut d) = diag_bg.lock() {
+                d.tap_running = false;
+                d.tap_enabled = false;
             }
             unsafe {
                 UnhookWindowsHookEx(hook);

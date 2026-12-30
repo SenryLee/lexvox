@@ -4,7 +4,7 @@ use crate::{
 };
 use lexvox_asr::{AsrEvent, AsrModel, AsrSession, DEFAULT_BEAM, SessionOptions, Word, join_words};
 use lexvox_audio::{AudioFrame, AudioRingBuffer, TARGET_SAMPLE_RATE};
-use lexvox_hotkey::ProbeVerdict;
+use lexvox_hotkey::{HotkeyDiagnostics, ProbeVerdict, SyntheticFnTestReport};
 use lexvox_lexicon::PostProcessor;
 use lexvox_store::AuditRecord;
 use std::{error::Error, fmt, sync::Arc};
@@ -143,6 +143,10 @@ pub struct PipelineSnapshot {
     pub active_bias_phrase_count: usize,
     /// 当前热键监听状态摘要（改键热重载后自动刷新）。
     pub hotkey_status: String,
+    /// 热键底层 Tap / RunLoop / 禁用重试 / 最近一次事件诊断快照（脱敏，不含普通打字）。
+    pub hotkey_diagnostics: HotkeyDiagnostics,
+    /// 最近一次应用内合成 Fn 链路自测结果。
+    pub last_self_test: Option<SyntheticFnTestReport>,
     /// 是否正在执行首次启动/手动键盘事件探测。
     pub probe_active: bool,
     /// 键盘探测剩余毫秒数。
@@ -285,6 +289,8 @@ impl<'m> DictationCoordinator<'m> {
             latest_audit: None,
             active_bias_phrase_count: self.active_bias_phrase_count,
             hotkey_status: String::new(),
+            hotkey_diagnostics: HotkeyDiagnostics::default(),
+            last_self_test: None,
             probe_active: false,
             probe_remaining_ms: 0,
             probe_verdict: None,

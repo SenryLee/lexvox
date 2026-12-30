@@ -11,7 +11,10 @@ mod resample;
 mod ring;
 mod wav;
 
-pub use mic::{CpalMicSource, check_microphone_permission, list_input_devices};
+pub use mic::{
+    CpalMicSource, MicHealthStatus, MicLevelMonitor, MicLevelSnapshot, check_microphone_permission,
+    classify_mic_health, list_input_devices, request_microphone_permission_blocking, rms_to_dbfs,
+};
 pub use resample::MonoResampler;
 pub use ring::AudioRingBuffer;
 pub use wav::{
@@ -263,5 +266,48 @@ mod tests {
         let err = no_dev.start().err().expect("无设备必须返回明确错误");
         assert!(matches!(err, AudioError::NoInputDevice));
         assert!(err.to_string().contains("麦克风设备"));
+    }
+
+    #[test]
+    fn mic_health_distinguishes_permission_no_device_stream_error_and_ready() {
+        let dev = vec![InputDeviceInfo {
+            name: "MacBook Pro 麦克风".to_owned(),
+            is_default: true,
+        }];
+        assert_eq!(
+            classify_mic_health(MicPermissionStatus::NotDetermined, None, &dev, true, None),
+            MicHealthStatus::PermissionRequired(MicPermissionStatus::NotDetermined)
+        );
+        assert_eq!(
+            classify_mic_health(MicPermissionStatus::Denied, None, &dev, true, None),
+            MicHealthStatus::PermissionRequired(MicPermissionStatus::Denied)
+        );
+        assert_eq!(
+            classify_mic_health(MicPermissionStatus::Authorized, None, &[], true, None),
+            MicHealthStatus::NoInputDevice
+        );
+        assert!(matches!(
+            classify_mic_health(
+                MicPermissionStatus::Authorized,
+                None,
+                &dev,
+                true,
+                Some("CoreAudio busy")
+            ),
+            MicHealthStatus::StreamFailed(_)
+        ));
+        assert_eq!(
+            classify_mic_health(MicPermissionStatus::Authorized, None, &dev, true, None),
+            MicHealthStatus::Ready {
+                device_name: "MacBook Pro 麦克风".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn rms_to_dbfs_maps_silence_and_full_scale_accurately() {
+        assert!((rms_to_dbfs(0.0) - (-60.0)).abs() < 0.01);
+        assert!((rms_to_dbfs(1.0) - 0.0).abs() < 0.01);
+        assert!((rms_to_dbfs(0.1) - (-20.0)).abs() < 0.1);
     }
 }

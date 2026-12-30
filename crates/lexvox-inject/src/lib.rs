@@ -95,6 +95,21 @@ impl fmt::Display for InjectError {
 
 impl Error for InjectError {}
 
+/// 触发当前平台的辅助功能授权官方提示路径并返回当前信任状态。
+///
+/// - macOS：调用 `AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: true})`；
+/// - 其他平台：返回 `true`。
+pub fn request_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility_permission_with_prompt()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// 跨平台上屏注入抽象（便于核心管线与测试替换假注入器）。
 pub trait TextInjector: Send + Sync {
     fn name(&self) -> &'static str;

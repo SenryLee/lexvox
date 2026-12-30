@@ -31,6 +31,236 @@ pub fn check_microphone_permission() -> MicPermissionStatus {
     }
 }
 
+/// 主动向操作系统请求麦克风权限（阻塞等待用户响应或立即返回既有结论，应在后台线程调用）。
+///
+/// - macOS：当状态为 `NotDetermined` 时调用官方 `+[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`
+///   触发系统授权弹窗并登记到「系统设置 → 隐私与安全性 → 麦克风」；非 `NotDetermined` 时直接返回实时状态。
+/// - 其他平台：返回 [`MicPermissionStatus::Unknown`]。
+pub fn request_microphone_permission_blocking() -> MicPermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+        macos_permission::request_blocking()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MicPermissionStatus::Unknown
+    }
+}
+
+/// 将线性 RMS（0.0..=1.0）换算为 dBFS（下限钳制在 -60.0 dBFS 便于电平表显示）。
+pub fn rms_to_dbfs(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 1e-6 {
+        return -60.0;
+    }
+    (20.0 * rms.min(1.0).log10()).clamp(-60.0, 0.0)
+}
+
+/// 麦克风链路健康分类（UI 上显式区分：无权限 / 无设备 / 启动失败 / 就绪）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MicHealthStatus {
+    PermissionRequired(MicPermissionStatus),
+    NoInputDevice,
+    StreamFailed(String),
+    Ready { device_name: String },
+}
+
+impl MicHealthStatus {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::PermissionRequired(MicPermissionStatus::NotDetermined) => "尚未请求权限",
+            Self::PermissionRequired(MicPermissionStatus::Denied) => "权限已被拒绝",
+            Self::PermissionRequired(MicPermissionStatus::Restricted) => "权限受系统限制",
+            Self::PermissionRequired(_) => "需麦克风权限",
+            Self::NoInputDevice => "无可用设备",
+            Self::StreamFailed(_) => "设备启动失败",
+            Self::Ready { .. } => "设备就绪",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::PermissionRequired(MicPermissionStatus::NotDetermined) => {
+                "尚未向系统申请麦克风权限，请点击「请求授权」触发系统弹窗。".to_owned()
+            }
+            Self::PermissionRequired(MicPermissionStatus::Denied) => {
+                "麦克风权限已被拒绝，请打开「系统设置 → 隐私与安全性 → 麦克风」允许 LexVox。"
+                    .to_owned()
+            }
+            Self::PermissionRequired(MicPermissionStatus::Restricted) => {
+                "当前系统策略限制访问麦克风。".to_owned()
+            }
+            Self::PermissionRequired(st) => format!("麦克风权限状态：{}", st.label()),
+            Self::NoInputDevice => "未检测到可用麦克风输入设备，请检查系统声音输入设置。".to_owned(),
+            Self::StreamFailed(err) => format!("麦克风流启动失败：{err}"),
+            Self::Ready { device_name } => format!("当前输入设备：{device_name}"),
+        }
+    }
+}
+
+/// 根据权限、设备列表、偏好设备名与最近流错误，确定性地分类麦克风健康状态（纯逻辑可单测）。
+pub fn classify_mic_health(
+    permission: MicPermissionStatus,
+    preferred_device: Option<&str>,
+    devices: &[InputDeviceInfo],
+    devices_enumerated: bool,
+    last_stream_error: Option<&str>,
+) -> MicHealthStatus {
+    match permission {
+        MicPermissionStatus::NotDetermined
+        | MicPermissionStatus::Denied
+        | MicPermissionStatus::Restricted => {
+            return MicHealthStatus::PermissionRequired(permission);
+        }
+        MicPermissionStatus::Authorized | MicPermissionStatus::Unknown => {}
+    }
+
+    if let Some(err) = last_stream_error.filter(|s| !s.trim().is_empty()) {
+        return MicHealthStatus::StreamFailed(err.to_owned());
+    }
+
+    if devices_enumerated && devices.is_empty() {
+        return MicHealthStatus::NoInputDevice;
+    }
+
+    if let Some(pref) = preferred_device {
+        if devices_enumerated && !devices.iter().any(|d| d.name == pref) {
+            return MicHealthStatus::StreamFailed(format!("找不到指定麦克风设备「{pref}」"));
+        }
+        return MicHealthStatus::Ready {
+            device_name: pref.to_owned(),
+        };
+    }
+
+    let name = devices
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| devices.first())
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "系统默认麦克风".to_owned());
+    MicHealthStatus::Ready { device_name: name }
+}
+
+/// 设置页与诊断面板实时麦克风电平快照（绝不含原始音频样本）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MicLevelSnapshot {
+    pub running: bool,
+    pub device_name: String,
+    pub rms: f32,
+    pub peak: f32,
+    pub db_fs: f32,
+    pub frames_received: u64,
+    pub non_zero_frames: u64,
+    pub last_error: Option<String>,
+}
+
+impl Default for MicLevelSnapshot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            device_name: String::new(),
+            rms: 0.0,
+            peak: 0.0,
+            db_fs: -60.0,
+            frames_received: 0,
+            non_zero_frames: 0,
+            last_error: None,
+        }
+    }
+}
+
+/// 设置页实时电平监测器：独占轻量线程读取 `CpalMicSource` 帧并更新 RMS/Peak/dBFS（不送入 ASR、不落盘）。
+pub struct MicLevelMonitor {
+    stop: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<MicLevelSnapshot>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MicLevelMonitor {
+    pub fn start(preferred_device: Option<String>) -> Result<Self, AudioError> {
+        let mut src = match preferred_device {
+            Some(name) => CpalMicSource::with_device_name(name),
+            None => CpalMicSource::system_default(),
+        };
+        let device_name = src.device_name();
+        let mut stream = src.start()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let snapshot = Arc::new(Mutex::new(MicLevelSnapshot {
+            running: true,
+            device_name,
+            ..MicLevelSnapshot::default()
+        }));
+        let snap_bg = Arc::clone(&snapshot);
+
+        let handle = thread::Builder::new()
+            .name("lexvox-mic-monitor".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match stream.recv_frame(Duration::from_millis(30)) {
+                        Ok(Some(frame)) => {
+                            if let Ok(mut g) = snap_bg.lock() {
+                                g.rms = frame.rms;
+                                g.peak = frame.peak;
+                                g.db_fs = rms_to_dbfs(frame.rms);
+                                g.frames_received = g.frames_received.saturating_add(1);
+                                if frame.peak > 1e-6 || frame.rms > 1e-6 {
+                                    g.non_zero_frames = g.non_zero_frames.saturating_add(1);
+                                }
+                                g.last_error = None;
+                            }
+                        }
+                        Ok(None) => {
+                            if stream.is_eof() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut g) = snap_bg.lock() {
+                                g.last_error = Some(err.to_string());
+                                g.running = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                stream.stop();
+                if let Ok(mut g) = snap_bg.lock() {
+                    g.running = false;
+                }
+            })
+            .map_err(|e| AudioError::StreamFailed(format!("创建电平监测线程失败：{e}")))?;
+
+        Ok(Self {
+            stop,
+            snapshot,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn snapshot(&self) -> MicLevelSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut g) = self.snapshot.lock() {
+            g.running = false;
+        }
+    }
+}
+
+impl Drop for MicLevelMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// 枚举当前系统可用音频输入设备（供设置页与诊断使用）。
 pub fn list_input_devices() -> Vec<InputDeviceInfo> {
     let host = cpal::default_host();
@@ -105,9 +335,14 @@ impl AudioSource for CpalMicSource {
 
     fn start(&mut self) -> Result<Box<dyn AudioStream>, AudioError> {
         match check_microphone_permission() {
+            MicPermissionStatus::NotDetermined => {
+                return Err(AudioError::PermissionDenied(
+                    "尚未授予麦克风权限，请在系统授权弹窗或「系统设置 → 隐私与安全性 → 麦克风」中允许 LexVox。".into(),
+                ));
+            }
             MicPermissionStatus::Denied => {
                 return Err(AudioError::PermissionDenied(
-                    "请在系统设置 → 隐私与安全性 → 麦克风 中允许 LexVox。".into(),
+                    "麦克风权限已被拒绝，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 LexVox。".into(),
                 ));
             }
             MicPermissionStatus::Restricted => {
@@ -115,7 +350,7 @@ impl AudioSource for CpalMicSource {
                     "当前系统策略限制访问麦克风。".into(),
                 ));
             }
-            _ => {}
+            MicPermissionStatus::Authorized | MicPermissionStatus::Unknown => {}
         }
 
         let preferred = self.preferred_device.clone();
@@ -347,7 +582,11 @@ impl Drop for CpalAudioStream {
 #[cfg(target_os = "macos")]
 mod macos_permission {
     use crate::MicPermissionStatus;
-    use std::ffi::{c_char, c_void};
+    use std::{
+        ffi::{c_char, c_void},
+        sync::{Mutex, OnceLock, mpsc},
+        time::Duration,
+    };
 
     #[link(name = "AVFoundation", kind = "framework")]
     unsafe extern "C" {}
@@ -364,6 +603,60 @@ mod macos_permission {
         fn objc_msgSend();
     }
 
+    unsafe extern "C" {
+        static _NSConcreteGlobalBlock: c_void;
+    }
+
+    /// Clang Block ABI（BLOCK_IS_GLOBAL = 1 << 28），供 AVFoundation 异步回调复用静态块，
+    /// Block_copy/Block_release 均为空操作，跨队列回调零悬垂风险。
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    #[repr(C)]
+    struct GlobalBoolBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(*mut c_void, bool),
+        descriptor: *const BlockDescriptor,
+    }
+
+    // SAFETY: GlobalBoolBlock 仅包含静态只读元数据与无状态函数指针。
+    unsafe impl Send for GlobalBoolBlock {}
+    unsafe impl Sync for GlobalBoolBlock {}
+
+    const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+    static BLOCK_DESC: BlockDescriptor = BlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<GlobalBoolBlock>(),
+    };
+    static MIC_BLOCK: OnceLock<GlobalBoolBlock> = OnceLock::new();
+    static MIC_WAITERS: OnceLock<Mutex<Vec<mpsc::Sender<bool>>>> = OnceLock::new();
+
+    unsafe extern "C" fn on_mic_request_complete(_block: *mut c_void, granted: bool) {
+        if let Some(waiters) = MIC_WAITERS.get()
+            && let Ok(mut list) = waiters.lock()
+        {
+            for tx in list.drain(..) {
+                let _ = tx.send(granted);
+            }
+        }
+    }
+
+    fn global_completion_block() -> *const GlobalBoolBlock {
+        let block = MIC_BLOCK.get_or_init(|| GlobalBoolBlock {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: on_mic_request_complete,
+            descriptor: &raw const BLOCK_DESC,
+        });
+        block as *const GlobalBoolBlock
+    }
+
     pub fn query() -> MicPermissionStatus {
         unsafe {
             let pool = objc_autoreleasePoolPush();
@@ -371,6 +664,59 @@ mod macos_permission {
             objc_autoreleasePoolPop(pool);
             status
         }
+    }
+
+    pub fn request_blocking() -> MicPermissionStatus {
+        let current = query();
+        if current != MicPermissionStatus::NotDetermined {
+            return current;
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            let waiters = MIC_WAITERS.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut list) = waiters.lock() {
+                list.push(tx);
+            }
+        }
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            trigger_request_inner();
+            objc_autoreleasePoolPop(pool);
+        }
+        // 等待用户在系统弹窗中做出选择（超时后仍回读实时授权状态）
+        let _ = rx.recv_timeout(Duration::from_secs(120));
+        query()
+    }
+
+    unsafe fn trigger_request_inner() {
+        let av_cls = unsafe { objc_getClass(c"AVCaptureDevice".as_ptr()) };
+        let ns_str_cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        if av_cls.is_null() || ns_str_cls.is_null() {
+            return;
+        }
+        let sel_str = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
+        let sel_req = unsafe {
+            sel_registerName(c"requestAccessForMediaType:completionHandler:".as_ptr())
+        };
+
+        let msg_str: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_char,
+        ) -> *const c_void = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let msg_req: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+
+        let media_type = unsafe { msg_str(ns_str_cls, sel_str, c"soun".as_ptr()) };
+        if media_type.is_null() {
+            return;
+        }
+        let block_ptr = global_completion_block() as *const c_void;
+        unsafe { msg_req(av_cls, sel_req, media_type, block_ptr) };
     }
 
     unsafe fn query_inner() -> MicPermissionStatus {

@@ -31,7 +31,9 @@ const MACOS_UNICODE_CHUNK_UNITS: usize = 16;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -57,11 +59,45 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+/// 触发 macOS 官方辅助功能授权提示（`AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: true})`），
+/// 并在系统设置「隐私与安全性 → 辅助功能」列表中登记本应用。
+pub fn request_accessibility_permission_with_prompt() -> bool {
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
 }
 
 pub fn is_secure_input_enabled() -> bool {

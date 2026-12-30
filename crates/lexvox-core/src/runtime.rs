@@ -9,8 +9,9 @@ use crate::{
 use lexvox_asr::AsrModel;
 use lexvox_audio::{AudioSource, TARGET_SAMPLE_RATE};
 use lexvox_hotkey::{
-    HotkeyBackendStatus, HotkeyController, KeyboardProbe, PipelineBusyState, ProbeVerdict,
-    SimulatedTrigger, TriggerAction, TriggerConfig, TriggerKey, TriggerStateMachine,
+    HotkeyBackendStatus, HotkeyController, HotkeyDiagnostics, KeyboardProbe, PipelineBusyState,
+    ProbeVerdict, SimulatedTrigger, SyntheticFnTestReport, TriggerAction, TriggerConfig,
+    TriggerKey, TriggerStateMachine,
 };
 use lexvox_inject::{InjectionConfig, TextInjector};
 use lexvox_lexicon::{LEXICON_VERSION, PostProcessor};
@@ -77,6 +78,8 @@ pub enum PipelineCommand {
     },
     /// 取消进行中的键盘事件探测。
     CancelKeyboardProbe,
+    /// 执行应用内合成 Fn `FlagsChanged` 链路自测（可选注入真实通道验证状态机与录音启动）。
+    RunSyntheticFnSelfTest { dispatch_to_pipeline: bool },
     /// 热更新管线配置（语种、低功耗模式、软上限时长、到时行为、无声自动停等，下次会话生效）。
     UpdatePipelineConfig(PipelineConfig),
     /// 热替换法律纠错润色与 32 偏置处理器（下一句/下次会话立即生效）。
@@ -157,6 +160,12 @@ impl PipelineHandle {
 
     pub fn cancel_keyboard_probe(&self) {
         let _ = self.cmd_tx.send(PipelineCommand::CancelKeyboardProbe);
+    }
+
+    pub fn run_synthetic_fn_self_test(&self, dispatch_to_pipeline: bool) {
+        let _ = self.cmd_tx.send(PipelineCommand::RunSyntheticFnSelfTest {
+            dispatch_to_pipeline,
+        });
     }
 
     pub fn update_pipeline_config(&self, cfg: PipelineConfig) {
@@ -246,12 +255,14 @@ impl PipelineRuntime {
         mut on_update: impl FnMut(PipelineSnapshot) + Send + 'static,
     ) -> Result<PipelineHandle, std::io::Error> {
         let sim = hotkey.simulator();
-        let hotkey_status = hotkey.status().clone();
+        let hotkey_status = hotkey.live_status();
+        let initial_diag = hotkey.diagnostics();
         let (cmd_tx, cmd_rx) = mpsc::channel::<PipelineCommand>();
         let initial_snap = PipelineSnapshot {
             soft_limit_ms: pipeline_cfg.soft_limit_ms,
             remaining_ms: pipeline_cfg.soft_limit_ms,
             hotkey_status: hotkey_status.summary(),
+            hotkey_diagnostics: initial_diag.clone(),
             ..PipelineSnapshot::default()
         };
         let shared_snap = Arc::new(Mutex::new(initial_snap));
@@ -283,12 +294,16 @@ impl PipelineRuntime {
         let handle = thread::Builder::new()
             .name("lexvox-pipeline".into())
             .spawn(move || {
-                let epoch = Instant::now();
+                // 与 HotkeyController 共享唯一单调时钟起点，消除热键时间戳与状态机宽限期时钟偏移。
+                let epoch = hotkey.started_at();
                 let mut sm = TriggerStateMachine::new(trigger_cfg);
                 let mut pending_queue = PendingCommitQueue::new();
                 let mut last_snap = snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut last_diag_sync = Instant::now();
                 let mut meta = RuntimeMeta {
-                    hotkey_status_text: hotkey.status().summary(),
+                    hotkey_status_text: hotkey.live_status().summary(),
+                    hotkey_diagnostics: initial_diag,
+                    last_self_test: None,
                     active_probe: None,
                     probe_verdict: None,
                     cache_generation: 0,
@@ -298,6 +313,8 @@ impl PipelineRuntime {
 
                 let mut publish = |meta: &RuntimeMeta, mut snap: PipelineSnapshot| {
                     snap.hotkey_status = meta.hotkey_status_text.clone();
+                    snap.hotkey_diagnostics = meta.hotkey_diagnostics.clone();
+                    snap.last_self_test = meta.last_self_test.clone();
                     snap.probe_active = meta.active_probe.is_some();
                     snap.probe_verdict = meta.probe_verdict.clone();
                     snap.cache_generation = meta.cache_generation;
@@ -364,6 +381,7 @@ impl PipelineRuntime {
                             PipelineCommand::UpdateTriggerKeys { primary, fallback } => {
                                 let status = hotkey.rebind(primary, fallback);
                                 meta.hotkey_status_text = status.summary();
+                                meta.hotkey_diagnostics = hotkey.diagnostics();
                                 need_publish_idle = true;
                             }
                             PipelineCommand::StartKeyboardProbe {
@@ -384,6 +402,16 @@ impl PipelineRuntime {
                             PipelineCommand::CancelKeyboardProbe => {
                                 meta.active_probe = None;
                                 meta.probe_verdict = None;
+                                need_publish_idle = true;
+                            }
+                            PipelineCommand::RunSyntheticFnSelfTest {
+                                dispatch_to_pipeline,
+                            } => {
+                                let report =
+                                    hotkey.run_synthetic_fn_self_test(dispatch_to_pipeline);
+                                meta.last_self_test = Some(report);
+                                meta.hotkey_diagnostics = hotkey.diagnostics();
+                                meta.hotkey_status_text = hotkey.live_status().summary();
                                 need_publish_idle = true;
                             }
                             PipelineCommand::UpdatePipelineConfig(cfg) => {
@@ -435,6 +463,19 @@ impl PipelineRuntime {
                     }
                     if shutdown {
                         break;
+                    }
+
+                    if last_diag_sync.elapsed() >= Duration::from_millis(250) {
+                        last_diag_sync = Instant::now();
+                        let latest_diag = hotkey.diagnostics();
+                        let latest_status = hotkey.live_status().summary();
+                        if latest_diag != meta.hotkey_diagnostics
+                            || latest_status != meta.hotkey_status_text
+                        {
+                            meta.hotkey_diagnostics = latest_diag;
+                            meta.hotkey_status_text = latest_status;
+                            need_publish_idle = true;
+                        }
                     }
 
                     if need_publish_idle {
@@ -604,7 +645,8 @@ impl PipelineRuntime {
                                 | PipelineCommand::RetryPendingInjection
                                 | PipelineCommand::UpdateTriggerKeys { .. }
                                 | PipelineCommand::StartKeyboardProbe { .. }
-                                | PipelineCommand::CancelKeyboardProbe => {}
+                                | PipelineCommand::CancelKeyboardProbe
+                                | PipelineCommand::RunSyntheticFnSelfTest { .. } => {}
                             }
                         }
                         if shutdown {
@@ -783,6 +825,8 @@ impl PipelineRuntime {
 
 struct RuntimeMeta {
     hotkey_status_text: String,
+    hotkey_diagnostics: HotkeyDiagnostics,
+    last_self_test: Option<SyntheticFnTestReport>,
     active_probe: Option<(KeyboardProbe, u64, u64)>,
     probe_verdict: Option<ProbeVerdict>,
     cache_generation: u64,

@@ -1,16 +1,23 @@
 //! 全局热键监听、触发状态机、首次键盘检测接口与模拟触发入口（spec §2）。
 //!
-//! - macOS：通过 `CGEventTap` 监听默认 `Fn / Globe` 及备用键 `Option + Space`（及 `Esc` 取消），
-//!   仅在 `#[cfg(target_os = "macos")]` 下链接 CoreGraphics / CoreFoundation / ApplicationServices。
+//! - macOS：通过 `CGEventTap`（`kCFRunLoopDefaultMode`）监听默认 `Fn / Globe` 及备用键 `Option + Space`（及 `Esc` 取消），
+//!   显式区分并暴露「输入监控（`CGPreflightListenEventAccess` / `CGRequestListenEventAccess`）」与
+//!   「辅助功能（`AXIsProcessTrusted` / `AXIsProcessTrustedWithOptions`）」状态，绝不静默失效。
 //! - Windows：通过 `WH_KEYBOARD_LL` 监听默认 `Right Ctrl` 及备用键 `Ctrl + Space`（及 `Esc` 取消），
 //!   严格隔离在 `#[cfg(windows)]` 下支持交叉编译检查。
-//! - 无权限或无真机按键的自动化环境可通过 [`SimulatedTrigger`] 走同一状态机与事件总线验证整条管线。
+//! - 无权限或无真机按键的自动化环境可通过 [`SimulatedTrigger`] 与应用内合成 Fn 自测走同一解码器、状态机与事件总线验证链路。
 
+pub mod decoder;
 mod macos;
 mod probe;
 mod state;
 mod windows;
 
+pub use decoder::{
+    DecodedMacEvent, MAC_EVENT_FLAGS_CHANGED, MAC_EVENT_KEY_DOWN, MAC_EVENT_KEY_UP,
+    MAC_FLAG_ALTERNATE, MAC_FLAG_SECONDARY_FN, MAC_KEYCODE_ESCAPE, MAC_KEYCODE_FN,
+    MAC_KEYCODE_GLOBE, MAC_KEYCODE_SPACE, MacKeyDecoder, is_mac_fn_keycode,
+};
 pub use probe::{KeyboardProbe, ProbeVerdict};
 pub use state::{
     ActivationMode, DEFAULT_HOLD_THRESHOLD_MS, PRESS_DEBOUNCE_MS, PipelineBusyState,
@@ -24,8 +31,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// 底层硬件监听状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,13 +49,17 @@ pub enum HotkeyBackendStatus {
         primary: TriggerKey,
         fallback: TriggerKey,
     },
-    /// 缺少系统权限，硬件全局热键降级为仅模拟触发可用。
+    /// 缺少系统权限或系统禁用，硬件全局热键降级为仅模拟触发可用。
     PermissionRequired { message: String },
     /// 仅模拟模式（例如自动化测试或明确关闭硬件钩子）。
     SimulatedOnly { reason: String },
 }
 
 impl HotkeyBackendStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::Active { primary, fallback } => {
@@ -51,10 +69,94 @@ impl HotkeyBackendStatus {
                     fallback.label()
                 )
             }
-            Self::PermissionRequired { message } => format!("缺少热键权限：{message}"),
+            Self::PermissionRequired { message } => format!("热键监听未就绪：{message}"),
             Self::SimulatedOnly { reason } => format!("模拟触发模式：{reason}"),
         }
     }
+}
+
+/// 面向 UI 诊断面板与日志的热键实时诊断快照（绝不含普通按键内容与录音文本）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyDiagnostics {
+    pub tap_created: bool,
+    pub tap_running: bool,
+    pub tap_enabled: bool,
+    /// 当前进程是否已获得操作系统全局事件监听权限（macOS `CGPreflightListenEventAccess`）。
+    /// 即使 `CGEventTapCreate` 返回非空句柄，缺少该权限时 macOS 仍会拦截跨应用键盘事件。
+    pub permission_granted: bool,
+    pub runloop_ticks: u64,
+    pub disabled_by_timeout_count: u64,
+    pub disabled_by_user_input_count: u64,
+    pub reenable_success_count: u64,
+    pub reenable_failed_count: u64,
+    pub last_error: Option<String>,
+    pub primary_key: TriggerKey,
+    pub fallback_key: TriggerKey,
+    pub fn_lock_inverted_detected: bool,
+    pub last_event_unix_ms: Option<u64>,
+    pub last_event_summary: String,
+    pub simulated_only: bool,
+}
+
+impl Default for HotkeyDiagnostics {
+    fn default() -> Self {
+        Self {
+            tap_created: false,
+            tap_running: false,
+            tap_enabled: false,
+            permission_granted: false,
+            runloop_ticks: 0,
+            disabled_by_timeout_count: 0,
+            disabled_by_user_input_count: 0,
+            reenable_success_count: 0,
+            reenable_failed_count: 0,
+            last_error: None,
+            primary_key: TriggerKey::platform_default(),
+            fallback_key: TriggerKey::platform_fallback(),
+            fn_lock_inverted_detected: false,
+            last_event_unix_ms: None,
+            last_event_summary: "尚未收到触发键事件".to_owned(),
+            simulated_only: false,
+        }
+    }
+}
+
+impl HotkeyDiagnostics {
+    pub fn is_effectively_active(&self) -> bool {
+        self.tap_created && self.tap_running && self.tap_enabled && self.permission_granted
+    }
+
+    pub fn tap_state_label(&self) -> &'static str {
+        if self.simulated_only {
+            "仅模拟模式（未注册系统钩子）"
+        } else if self.is_effectively_active() {
+            "已建立且运行中"
+        } else if self.tap_created && !self.permission_granted {
+            "缺输入监控权限（受限句柄）"
+        } else if self.tap_created && !self.tap_enabled {
+            "已建立但被系统禁用"
+        } else {
+            "未建立（缺权限或初始化失败）"
+        }
+    }
+}
+
+/// 平台级合成回环自测结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntheticTapLoopback {
+    pub attempted: bool,
+    pub received: bool,
+    pub detail: String,
+}
+
+/// 应用内合成 Fn `FlagsChanged` 链路自测结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntheticFnTestReport {
+    pub os_tap_loopback: SyntheticTapLoopback,
+    pub decoder_normal_ok: bool,
+    pub decoder_fn_lock_ok: bool,
+    pub dispatched_to_channel: bool,
+    pub summary: String,
 }
 
 /// 可克隆的模拟触发句柄（内部 API），向与真实硬件完全一致的事件通道注入按下/松开/点按/取消事件。
@@ -126,7 +228,7 @@ impl SimulatedTrigger {
     }
 }
 
-/// 热键控制器：统一收拢平台全局监听与模拟触发入口。
+/// 热键控制器：统一收拢平台全局监听、实时诊断与模拟触发入口。
 pub struct HotkeyController {
     tx: mpsc::Sender<RawKeyEvent>,
     rx: mpsc::Receiver<RawKeyEvent>,
@@ -134,18 +236,32 @@ pub struct HotkeyController {
     started_at: Instant,
     simulated_only: bool,
     status: HotkeyBackendStatus,
+    diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
     stop_flag: Arc<AtomicBool>,
-    _guard: Option<Box<dyn PlatformGuard>>,
+    guard: Option<Box<dyn PlatformGuard>>,
 }
 
-pub(crate) trait PlatformGuard: Send {}
+pub(crate) trait PlatformGuard: Send {
+    fn probe_os_synthetic_fn(&self) -> SyntheticTapLoopback {
+        SyntheticTapLoopback {
+            attempted: false,
+            received: false,
+            detail: "当前平台未实现系统级 CGEventPost 回环探测。".to_owned(),
+        }
+    }
+}
 
 impl HotkeyController {
-    /// 启动平台全局热键监听（若系统未授权限则优雅降级为 `PermissionRequired`，仍保留模拟触发能力）。
+    /// 启动平台全局热键监听（若系统未授权限则优雅降级为 `PermissionRequired`，并完整记录诊断状态）。
     pub fn start(primary: TriggerKey, fallback: TriggerKey) -> Self {
         let (tx, rx) = mpsc::channel();
         let started_at = Instant::now();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let diagnostics = Arc::new(Mutex::new(HotkeyDiagnostics {
+            primary_key: primary,
+            fallback_key: fallback,
+            ..HotkeyDiagnostics::default()
+        }));
         let sim = SimulatedTrigger {
             tx: tx.clone(),
             primary: Arc::new(Mutex::new(primary)),
@@ -158,6 +274,7 @@ impl HotkeyController {
             tx.clone(),
             started_at,
             Arc::clone(&stop_flag),
+            Arc::clone(&diagnostics),
         );
 
         Self {
@@ -167,8 +284,9 @@ impl HotkeyController {
             started_at,
             simulated_only: false,
             status,
+            diagnostics,
             stop_flag,
-            _guard: guard,
+            guard,
         }
     }
 
@@ -177,6 +295,14 @@ impl HotkeyController {
         let (tx, rx) = mpsc::channel();
         let started_at = Instant::now();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let reason_str = reason.into();
+        let diagnostics = Arc::new(Mutex::new(HotkeyDiagnostics {
+            primary_key: primary,
+            fallback_key: TriggerKey::platform_fallback(),
+            simulated_only: true,
+            last_event_summary: format!("模拟触发模式（{reason_str}）"),
+            ..HotkeyDiagnostics::default()
+        }));
         let sim = SimulatedTrigger {
             tx: tx.clone(),
             primary: Arc::new(Mutex::new(primary)),
@@ -188,22 +314,26 @@ impl HotkeyController {
             sim,
             started_at,
             simulated_only: true,
-            status: HotkeyBackendStatus::SimulatedOnly {
-                reason: reason.into(),
-            },
+            status: HotkeyBackendStatus::SimulatedOnly { reason: reason_str },
+            diagnostics,
             stop_flag,
-            _guard: None,
+            guard: None,
         }
     }
 
-    /// 热重新绑定主键与备用键（停掉旧平台钩子并按新键位重启监听，设置页改键后立即生效）。
+    /// 与 `PipelineRuntime` 共享的唯一单调时钟起点，消除热键时间戳与管线轮询时钟偏移。
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    /// 热重新绑定主键与备用键（或权限变更后重试建立 `CGEventTap`）。
     pub fn rebind(&mut self, primary: TriggerKey, fallback: TriggerKey) -> HotkeyBackendStatus {
         *self.sim.primary.lock().unwrap_or_else(|e| e.into_inner()) = primary;
         if self.simulated_only {
             return self.status.clone();
         }
         self.stop_flag.store(true, Ordering::SeqCst);
-        self._guard = None;
+        self.guard = None;
         let next_stop = Arc::new(AtomicBool::new(false));
         let (status, guard) = start_platform_listener(
             primary,
@@ -211,15 +341,157 @@ impl HotkeyController {
             self.tx.clone(),
             self.started_at,
             Arc::clone(&next_stop),
+            Arc::clone(&self.diagnostics),
         );
         self.stop_flag = next_stop;
         self.status = status.clone();
-        self._guard = guard;
+        self.guard = guard;
         status
     }
 
     pub fn status(&self) -> &HotkeyBackendStatus {
         &self.status
+    }
+
+    /// 返回包含实时 tap 禁用态与系统监听权限的动态状态摘要。
+    pub fn live_status(&self) -> HotkeyBackendStatus {
+        let diag = self.diagnostics();
+        if diag.simulated_only {
+            return self.status.clone();
+        }
+        if diag.is_effectively_active() {
+            HotkeyBackendStatus::Active {
+                primary: diag.primary_key,
+                fallback: diag.fallback_key,
+            }
+        } else {
+            HotkeyBackendStatus::PermissionRequired {
+                message: diag
+                    .last_error
+                    .unwrap_or_else(|| "全局热键监听未激活，请检查输入监控与辅助功能权限。".into()),
+            }
+        }
+    }
+
+    pub fn diagnostics(&self) -> HotkeyDiagnostics {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 执行应用内合成 Fn `FlagsChanged` 链路自测：
+    /// 1. 若当前 tap 已建成，先探测系统级 `CGEventPost(kCGHIDEventTap)` 合成 Fn 能否被自家 `CGEventTap` 回调收到；
+    /// 2. 通过与 `event_tap_callback` 完全相同的 `MacKeyDecoder` 验证正常 Fn 与 FnLock 反转态解码；
+    /// 3. 当 `dispatch_to_channel == true` 时，将解码产出的 `TriggerDown`/`TriggerUp` 注入真实热键通道驱动状态机与录音启动。
+    pub fn run_synthetic_fn_self_test(&self, dispatch_to_channel: bool) -> SyntheticFnTestReport {
+        let os_tap_loopback = if let Some(guard) = self.guard.as_ref() {
+            guard.probe_os_synthetic_fn()
+        } else {
+            SyntheticTapLoopback {
+                attempted: false,
+                received: false,
+                detail: if self.simulated_only {
+                    "跳过系统级 CGEventTap 回环：当前为纯模拟触发模式。".to_owned()
+                } else {
+                    "跳过系统级 CGEventTap 回环：当前 CGEventTap 未建立（缺输入监控/辅助功能权限）。"
+                        .to_owned()
+                },
+            }
+        };
+
+        // 验证正常模式 Fn（0 -> 1 -> 0）
+        let t0 = self.started_at.elapsed().as_millis() as u64;
+        let mut normal_dec = MacKeyDecoder::new(TriggerKey::MacFn, TriggerKey::MacOptionSpace);
+        let d_down = normal_dec.decode(
+            MAC_EVENT_FLAGS_CHANGED,
+            MAC_KEYCODE_FN,
+            MAC_FLAG_SECONDARY_FN,
+            t0,
+        );
+        let d_up = normal_dec.decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, 0, t0 + 20);
+        let decoder_normal_ok = matches!(
+            (&d_down, &d_up),
+            (
+                Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerDown {
+                        key: TriggerKey::MacFn,
+                        ..
+                    },
+                    ..
+                }),
+                Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerUp {
+                        key: TriggerKey::MacFn,
+                        ..
+                    },
+                    ..
+                })
+            )
+        );
+
+        // 验证 FnLock 反转模式（静息 1，按下 0 -> 松开 1）
+        let mut inv_dec = MacKeyDecoder::new(TriggerKey::MacFn, TriggerKey::MacOptionSpace);
+        let inv_down = inv_dec.decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, 0, t0 + 40);
+        let inv_up = inv_dec.decode(
+            MAC_EVENT_FLAGS_CHANGED,
+            MAC_KEYCODE_FN,
+            MAC_FLAG_SECONDARY_FN,
+            t0 + 60,
+        );
+        let decoder_fn_lock_ok = matches!(
+            (&inv_down, &inv_up),
+            (
+                Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerDown {
+                        key: TriggerKey::MacFn,
+                        ..
+                    },
+                    fn_lock_inverted: true,
+                    ..
+                }),
+                Some(DecodedMacEvent {
+                    event: RawKeyEvent::TriggerUp {
+                        key: TriggerKey::MacFn,
+                        ..
+                    },
+                    fn_lock_inverted: true,
+                    ..
+                })
+            )
+        );
+
+        let mut dispatched = false;
+        if dispatch_to_channel
+            && let (Some(down), Some(up)) = (d_down, d_up)
+        {
+            let _ = self.tx.send(down.event);
+            let _ = self.tx.send(up.event);
+            dispatched = true;
+            if let Ok(mut d) = self.diagnostics.lock() {
+                d.last_event_unix_ms = Some(now_unix_ms());
+                d.last_event_summary =
+                    "[合成自测] FlagsChanged kc=63 secFn=1→0 → 已注入真实状态机通道".to_owned();
+            }
+        }
+
+        let summary = format!(
+            "解码器(正常Fn={}, FnLock反转={}) · 通道注入={} · 系统Tap回环(尝试={}, 收到={})：{}",
+            decoder_normal_ok,
+            decoder_fn_lock_ok,
+            dispatched,
+            os_tap_loopback.attempted,
+            os_tap_loopback.received,
+            os_tap_loopback.detail
+        );
+
+        SyntheticFnTestReport {
+            os_tap_loopback,
+            decoder_normal_ok,
+            decoder_fn_lock_ok,
+            dispatched_to_channel: dispatched,
+            summary,
+        }
     }
 
     pub fn simulator(&self) -> SimulatedTrigger {
@@ -241,11 +513,47 @@ impl Drop for HotkeyController {
     }
 }
 
-/// 检查当前进程是否具备全局按键监听所需的系统辅助功能权限。
+/// 检查当前进程是否具备系统辅助功能权限（`AXIsProcessTrusted`）。
 pub fn platform_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::is_accessibility_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 触发系统辅助功能官方授权提示（macOS `AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: true})`）。
+pub fn request_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility_permission_with_prompt()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 检查当前进程是否具备 macOS「输入监控」权限（`CGPreflightListenEventAccess`）。
+pub fn platform_input_monitoring_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_input_monitoring_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 触发 macOS「输入监控」官方授权提示（`CGRequestListenEventAccess`），并向系统设置登记本应用。
+pub fn request_input_monitoring_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_input_monitoring_permission()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -259,24 +567,25 @@ fn start_platform_listener(
     tx: mpsc::Sender<RawKeyEvent>,
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
+    diagnostics: Arc<Mutex<HotkeyDiagnostics>>,
 ) -> (HotkeyBackendStatus, Option<Box<dyn PlatformGuard>>) {
     #[cfg(target_os = "macos")]
     {
-        macos::start_listener(primary, fallback, tx, started_at, stop_flag)
+        macos::start_listener(primary, fallback, tx, started_at, stop_flag, diagnostics)
     }
     #[cfg(windows)]
     {
-        windows::start_listener(primary, fallback, tx, started_at, stop_flag)
+        windows::start_listener(primary, fallback, tx, started_at, stop_flag, diagnostics)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (primary, fallback, tx, started_at, stop_flag);
-        (
-            HotkeyBackendStatus::SimulatedOnly {
-                reason: "当前平台未启用原生全局钩子".into(),
-            },
-            None,
-        )
+        let reason = "当前平台未启用原生全局钩子".to_owned();
+        if let Ok(mut d) = diagnostics.lock() {
+            d.simulated_only = true;
+            d.last_error = Some(reason.clone());
+        }
+        (HotkeyBackendStatus::SimulatedOnly { reason }, None)
     }
 }
 
@@ -469,5 +778,139 @@ mod tests {
             .expect("应收到松开事件");
         assert!(matches!(ev1, RawKeyEvent::TriggerDown { .. }));
         assert!(matches!(ev2, RawKeyEvent::TriggerUp { .. }));
+    }
+
+    #[test]
+    fn mac_key_decoder_handles_normal_fn_fnlock_inverted_and_ignores_arrow_secondary_fn() {
+        let mut dec = MacKeyDecoder::new(TriggerKey::MacFn, TriggerKey::MacOptionSpace);
+
+        // 1. 方向键（kc=126）携带 SecondaryFn 标志绝不可误触发 Fn
+        assert!(
+            dec.decode(MAC_EVENT_FLAGS_CHANGED, 126, MAC_FLAG_SECONDARY_FN, 100)
+                .is_none()
+        );
+        assert!(!dec.is_fn_pressed());
+
+        // 2. 正常 Fn（FnLock 关）：0 -> 1 按下，1 -> 0 松开
+        let down = dec
+            .decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, MAC_FLAG_SECONDARY_FN, 200)
+            .expect("正常按下 Fn 应解码为 TriggerDown");
+        assert_eq!(
+            down.event,
+            RawKeyEvent::TriggerDown {
+                key: TriggerKey::MacFn,
+                at_ms: 200
+            }
+        );
+        assert!(!down.fn_lock_inverted);
+
+        let up = dec
+            .decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, 0, 260)
+            .expect("正常松开 Fn 应解码为 TriggerUp");
+        assert_eq!(
+            up.event,
+            RawKeyEvent::TriggerUp {
+                key: TriggerKey::MacFn,
+                at_ms: 260
+            }
+        );
+
+        // 3. FnLock 开启导致静息位反转为 1：按下 Fn 时 SecondaryFn 变为 0，松开恢复为 1
+        let inv_down = dec
+            .decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, 0, 500)
+            .expect("FnLock 反转按下 Fn 应自适应为 TriggerDown");
+        assert_eq!(
+            inv_down.event,
+            RawKeyEvent::TriggerDown {
+                key: TriggerKey::MacFn,
+                at_ms: 500
+            }
+        );
+        assert!(inv_down.fn_lock_inverted);
+        assert!(dec.is_fn_lock_inverted());
+
+        let inv_up = dec
+            .decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_FN, MAC_FLAG_SECONDARY_FN, 620)
+            .expect("FnLock 反转松开 Fn 应解码为 TriggerUp");
+        assert_eq!(
+            inv_up.event,
+            RawKeyEvent::TriggerUp {
+                key: TriggerKey::MacFn,
+                at_ms: 620
+            }
+        );
+
+        // 4. Globe 键码 179 同样兼容，且再次翻转回正常态也能自动恢复
+        let globe_down = dec
+            .decode(
+                MAC_EVENT_FLAGS_CHANGED,
+                MAC_KEYCODE_GLOBE,
+                MAC_FLAG_SECONDARY_FN,
+                900,
+            )
+            .expect("Globe 键恢复正常态应解码为 TriggerDown");
+        assert!(!globe_down.fn_lock_inverted);
+        let globe_up = dec
+            .decode(MAC_EVENT_FLAGS_CHANGED, MAC_KEYCODE_GLOBE, 0, 950)
+            .expect("Globe 键松开应解码为 TriggerUp");
+        assert!(matches!(
+            globe_up.event,
+            RawKeyEvent::TriggerUp {
+                key: TriggerKey::MacFn,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn synthetic_fn_self_test_dispatches_decoded_events_into_controller_channel() {
+        let ctrl = HotkeyController::simulated_only(TriggerKey::MacFn, "合成自测单测");
+        let report = ctrl.run_synthetic_fn_self_test(true);
+        assert!(report.decoder_normal_ok);
+        assert!(report.decoder_fn_lock_ok);
+        assert!(report.dispatched_to_channel);
+
+        let ev1 = ctrl
+            .recv_timeout(Duration::from_millis(50))
+            .expect("通道应收到解码后的 Fn Down");
+        let ev2 = ctrl
+            .recv_timeout(Duration::from_millis(50))
+            .expect("通道应收到解码后的 Fn Up");
+        assert!(matches!(
+            ev1,
+            RawKeyEvent::TriggerDown {
+                key: TriggerKey::MacFn,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ev2,
+            RawKeyEvent::TriggerUp {
+                key: TriggerKey::MacFn,
+                ..
+            }
+        ));
+        assert!(
+            ctrl.diagnostics()
+                .last_event_summary
+                .contains("FlagsChanged")
+        );
+    }
+
+    #[test]
+    fn hotkey_diagnostics_never_reports_active_without_listen_permission() {
+        let mut diag = HotkeyDiagnostics {
+            tap_created: true,
+            tap_running: true,
+            tap_enabled: true,
+            permission_granted: false,
+            ..HotkeyDiagnostics::default()
+        };
+        assert!(!diag.is_effectively_active());
+        assert!(diag.tap_state_label().contains("缺输入监控"));
+
+        diag.permission_granted = true;
+        assert!(diag.is_effectively_active());
+        assert_eq!(diag.tap_state_label(), "已建立且运行中");
     }
 }
