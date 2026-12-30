@@ -198,7 +198,62 @@ pub fn configure_floating_window_non_hiding() {
     }
 }
 
-/// 查询当前主屏幕逻辑尺寸 `(width, height)`，用于钳制光标跟随小窗不越界。
+/// 查询指定屏幕坐标（或主屏）所属显示器的逻辑矩形 `(x, y, width, height)`（左上角原点）。
+/// 用于在多显示器环境下把说话小机器人固定锚定在「开始聆听时聚焦窗口所在显示器」的下方居中，绝不漂移。
+pub fn active_display_bounds(focus_point: Option<(f64, f64)>) -> (f32, f32, f32, f32) {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect {
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+            fn CGGetDisplaysWithPoint(
+                point: CGPoint,
+                max_displays: u32,
+                displays: *mut u32,
+                matching_display_count: *mut u32,
+            ) -> i32;
+        }
+        let mut display_id = unsafe { CGMainDisplayID() };
+        if let Some((fx, fy)) = focus_point
+            && fx.is_finite()
+            && fy.is_finite()
+        {
+            let mut matched: u32 = 0;
+            let mut count: u32 = 0;
+            let err = unsafe {
+                CGGetDisplaysWithPoint(CGPoint { x: fx, y: fy }, 1, &mut matched, &mut count)
+            };
+            if err == 0 && count > 0 {
+                display_id = matched;
+            }
+        }
+        let b = unsafe { CGDisplayBounds(display_id) };
+        if b.w > 320.0 && b.h > 240.0 {
+            return (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = focus_point;
+    let (w, h) = primary_screen_size();
+    (0.0, 0.0, w, h)
+}
+
+/// 查询当前主屏幕逻辑尺寸 `(width, height)`，用于钳制设置窗口不越界。
 pub fn primary_screen_size() -> (f32, f32) {
     #[cfg(target_os = "macos")]
     {

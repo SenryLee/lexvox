@@ -28,16 +28,16 @@ use lexvox_hotkey::{
     platform_input_monitoring_trusted, request_input_monitoring_permission,
 };
 use lexvox_inject::{
-    CaretRect, InjectionMode, PermissionStatus, PlatformInjector, TextInjector,
-    query_frontmost_target, request_accessibility_permission,
+    InjectionMode, PermissionStatus, PlatformInjector, TextInjector, query_frontmost_target,
+    request_accessibility_permission,
 };
 use lexvox_lexicon::{LEXICON_SOURCE_COMMIT, LegalLexicon, LexiconStats, PostProcessor};
 use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
 use lexvox_store::{
     ActivationModeSetting, AppConfig, AudioCacheStore, AuditHistoryStore, AuditRecord,
     BlacklistStore, CacheEntry, CacheUsage, ConfigStore, DiagnosticLogger, LogLevel, StoreDirs,
-    UserLexiconStore, format_bytes, now_unix_ms, redact_user_paths, resolve_cache_dir,
-    validate_writable_dir,
+    UserLexiconStore, WindowGeometry, format_bytes, now_unix_ms, redact_user_paths,
+    resolve_cache_dir, validate_writable_dir,
 };
 use platform::{FilePickKind, SystemSettingsPane};
 use settings::{SettingAction, SettingsModel, SettingsUiState, Tab, from_hotkey_key, to_hotkey_key};
@@ -81,6 +81,7 @@ struct LaunchArgs {
     data_dir: Option<PathBuf>,
     inject_mode: Option<InjectionMode>,
     smoke_textbox: bool,
+    demo_done_sequence: bool,
 }
 
 impl Default for LaunchArgs {
@@ -104,6 +105,7 @@ impl Default for LaunchArgs {
             data_dir: None,
             inject_mode: None,
             smoke_textbox: false,
+            demo_done_sequence: false,
         }
     }
 }
@@ -303,6 +305,7 @@ fn parse_launch_args() -> LaunchArgs {
                 }
             }
             "--smoke-textbox" => cfg.smoke_textbox = true,
+            "--demo-done-sequence" => cfg.demo_done_sequence = true,
             _ => {}
         }
     }
@@ -311,10 +314,14 @@ fn parse_launch_args() -> LaunchArgs {
 
 fn main() -> eframe::Result {
     let launch = parse_launch_args();
+    // 预创建底部居中定位但初始隐藏的机器人指示窗：空闲时完全不可见、按键瞬间零建窗延迟弹出
+    let init_display = platform::active_display_bounds(None);
+    let init_pos = floating::compute_bottom_center_anchor(floating::FLOATING_SIZE, init_display);
     let viewport = ViewportBuilder::default()
         .with_icon(assets::app_window_icon())
         .with_inner_size(floating::FLOATING_SIZE)
-        .with_position([80.0, 100.0])
+        .with_position(init_pos)
+        .with_visible(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_transparent(true)
@@ -689,9 +696,12 @@ struct Shell {
     dismissed_errors: Vec<String>,
     warning_dismissed: bool,
     floating_window_configured: bool,
-    last_caret_poll: Instant,
-    last_caret_rect: Option<CaretRect>,
+    floating_visible: bool,
+    session_display_bounds: Option<(f32, f32, f32, f32)>,
+    caret_anchor_summary: String,
     last_floating_pos: Option<[f32; 2]>,
+    last_saved_settings_geo: Option<WindowGeometry>,
+    last_tab: Tab,
     done_auto_collapse_at: Option<Instant>,
     hotkey_status_text: String,
     audio_status_text: String,
@@ -989,7 +999,7 @@ impl Shell {
         // 冷启动即声明模型扫描/加载中，防止用户在头 1 秒按下触发键误报「请放置模型包」
         pipeline.set_model_loading_status(true, None);
 
-        // 模型目录后台轮询线程（spec §4.5.2）
+        // 模型目录后台扫描线程（事件驱动零闲置轮询：仅在启动、手动刷新、切入模型页或用户拖入文件稳定期内唤醒）
         let mut scanner = Scanner::new(dirs.clone());
         let scan_notify = notify.clone();
         thread::Builder::new()
@@ -1004,17 +1014,22 @@ impl Shell {
                     };
                     let waiting = rows.iter().any(|row| row.status == Status::Waiting);
                     scan_notify(Event::Scanned(rows));
-                    manual = match requests.recv_timeout(Duration::from_secs(if waiting {
-                        1
+                    manual = if waiting {
+                        match requests.recv_timeout(Duration::from_secs(1)) {
+                            Ok(()) => true,
+                            Err(mpsc::RecvTimeoutError::Timeout) => false,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     } else {
-                        2
-                    })) {
-                        Ok(()) => true,
-                        Err(mpsc::RecvTimeoutError::Timeout) => false,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        match requests.recv() {
+                            Ok(()) => true,
+                            Err(_) => break,
+                        }
                     };
                 }
             })?;
+
+        let last_saved_settings_geo = app_cfg.general.settings_window_geometry;
 
         let snapshot = pipeline.snapshot();
         let settings_open = !launch.no_settings;
@@ -1062,9 +1077,15 @@ impl Shell {
             dismissed_errors: Vec::new(),
             warning_dismissed: false,
             floating_window_configured: false,
-            last_caret_poll: Instant::now() - Duration::from_secs(1),
-            last_caret_rect: None,
+            floating_visible: false,
+            session_display_bounds: None,
+            caret_anchor_summary: format!(
+                "底部居中固定锚点（距底边 {:.0}px 避让 Dock，空闲隐藏）",
+                floating::BOTTOM_ANCHOR_CLEARANCE_PX
+            ),
             last_floating_pos: None,
+            last_saved_settings_geo,
+            last_tab: tab,
             done_auto_collapse_at: None,
             hotkey_status_text,
             audio_status_text,
@@ -2336,6 +2357,28 @@ impl Shell {
                         },
                     );
                 }
+                SettingAction::DismissActiveNotice => {
+                    let archived = self
+                        .snapshot
+                        .error_message
+                        .clone()
+                        .or_else(|| self.snapshot.last_injection_error.clone())
+                        .or_else(|| self.model_error_detail.clone());
+                    if let Some(err_text) = archived {
+                        self.dismissed_errors.push(format!("[{}] {err_text}", now_unix_ms()));
+                        if self.dismissed_errors.len() > 20 {
+                            let drain = self.dismissed_errors.len() - 20;
+                            self.dismissed_errors.drain(..drain);
+                        }
+                    }
+                    self.warning_dismissed = true;
+                    self.done_auto_collapse_at = None;
+                    if self.voice_state == VoiceState::Error || self.voice_state == VoiceState::Done {
+                        self.voice_state = VoiceState::Idle;
+                        self.demo_state = None;
+                        self.pipeline.dismiss_error();
+                    }
+                }
             }
         }
     }
@@ -2353,6 +2396,32 @@ impl Shell {
         let probe_verdict = self.snapshot.probe_verdict.as_ref();
         let mic_health = self.current_mic_health();
         let live_audio_level = self.snapshot.audio_level;
+        let perm_warning = self.floating_permission_warning();
+        let active_notice = if self.voice_state == VoiceState::Error {
+            let err_body = self
+                .snapshot
+                .error_message
+                .clone()
+                .or_else(|| self.snapshot.last_injection_error.clone())
+                .or_else(|| self.model_error_detail.clone())
+                .unwrap_or_else(|| "识别或上屏发生错误，请查看诊断信息。".to_owned());
+            let pane = if err_body.contains("麦克风") {
+                Some(SystemSettingsPane::Microphone)
+            } else if err_body.contains("辅助功能") {
+                Some(SystemSettingsPane::Accessibility)
+            } else if err_body.contains("输入监控") {
+                Some(SystemSettingsPane::InputMonitoring)
+            } else {
+                None
+            };
+            Some(("出错".to_owned(), err_body, true, pane))
+        } else if !self.warning_dismissed
+            && let Some(warn) = perm_warning
+        {
+            Some((warn.badge, warn.message, false, Some(warn.target_pane)))
+        } else {
+            None
+        };
 
         let actions = settings::show(
             ctx,
@@ -2380,8 +2449,12 @@ impl Shell {
                 last_self_test: self.snapshot.last_self_test.as_ref(),
                 captured_target_summary: &self.snapshot.captured_target_summary,
                 streaming_revision_count: self.snapshot.streaming_revision_count,
+                streaming_retyped_chars: self.snapshot.streaming_retyped_chars,
+                hotkey_to_listening_ms: self.snapshot.hotkey_to_listening_ms,
+                caret_anchor_summary: &self.caret_anchor_summary,
                 stream_guard_notice: self.snapshot.stream_guard_notice.as_deref(),
                 dismissed_errors: &self.dismissed_errors,
+                active_notice,
                 audio_status_text: &self.audio_status_text,
                 mic_permission: self.mic_permission,
                 input_monitoring_trusted: self.input_monitoring_trusted,
@@ -2418,6 +2491,28 @@ impl Shell {
         }
         if self.anim != prev_anim {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if self.tab != self.last_tab {
+            self.last_tab = self.tab;
+            if self.tab == Tab::Models {
+                let _ = self.rescan.try_send(());
+            }
+        }
+        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect)
+            && outer.width() >= 400.0
+            && outer.height() >= 300.0
+        {
+            let geo = WindowGeometry {
+                x: outer.min.x.round() as i32,
+                y: outer.min.y.round() as i32,
+                width: outer.width().round() as u32,
+                height: outer.height().round() as u32,
+            };
+            if self.last_saved_settings_geo != Some(geo) {
+                self.last_saved_settings_geo = Some(geo);
+                self.config_store.get_mut().general.settings_window_geometry = Some(geo);
+                self.save_config();
+            }
         }
         if !actions.is_empty() {
             self.handle_setting_actions(ctx, actions);
@@ -2634,11 +2729,14 @@ impl eframe::App for Shell {
                             self.logged_done = true;
                             self.done_at = Some(Instant::now());
                             eprintln!(
-                                "[LEXVOX-SMOKE] finished phase={:?} partial_updates={} queue_len={} injected_count={} bias_phrases={} first_wall_ms={:.1} first_audio_ms={:.0} final_pending=\"{}\" last_injected=\"{}\" error={:?}",
+                                "[LEXVOX-SMOKE] finished phase={:?} partial_updates={} queue_len={} injected_count={} revisions={} retyped={} hotkey_ms={:.1} bias_phrases={} first_wall_ms={:.1} first_audio_ms={:.0} final_pending=\"{}\" last_injected=\"{}\" error={:?}",
                                 snap.phase,
                                 snap.partial_updates,
                                 snap.pending_queue_len,
                                 snap.injected_count,
+                                snap.streaming_revision_count,
+                                snap.streaming_retyped_chars,
+                                snap.hotkey_to_listening_ms.unwrap_or(-1.0),
                                 snap.active_bias_phrase_count,
                                 snap.first_partial_wall_ms.unwrap_or(-1.0),
                                 snap.first_partial_audio_ms.unwrap_or(-1.0),
@@ -2687,9 +2785,49 @@ impl eframe::App for Shell {
                         trim_process_heap();
                     }
                     if snap.phase == PipelinePhase::Done {
-                        self.done_auto_collapse_at = Some(Instant::now() + Duration::from_millis(2500));
+                        self.done_auto_collapse_at = Some(
+                            Instant::now()
+                                + Duration::from_secs_f64(floating::DONE_BUBBLE_AUTO_HIDE_SECS),
+                        );
                     } else {
                         self.done_auto_collapse_at = None;
+                    }
+                    if prev_phase != PipelinePhase::Listening
+                        && snap.phase == PipelinePhase::Listening
+                    {
+                        let focus_pt = if self.accessibility_permission.is_granted() {
+                            let my_pid = std::process::id() as i32;
+                            query_frontmost_target()
+                                .filter(|t| t.pid != my_pid || self.launch.smoke_textbox)
+                                .and_then(|t| t.caret_rect)
+                                .map(|r| (r.x, r.y))
+                        } else {
+                            None
+                        };
+                        let bounds = platform::active_display_bounds(focus_pt);
+                        self.session_display_bounds = Some(bounds);
+                        let anchor = floating::compute_bottom_center_anchor(
+                            floating::FLOATING_MIC_SIZE,
+                            bounds,
+                        );
+                        self.caret_anchor_summary = format!(
+                            "底部居中固定锚点 @ ({:.0}, {:.0}) 显示器 {:.0}×{:.0}（距底边 {:.0}px 避让 Dock）",
+                            anchor[0],
+                            anchor[1],
+                            bounds.2,
+                            bounds.3,
+                            floating::BOTTOM_ANCHOR_CLEARANCE_PX
+                        );
+                        if let Some(hk_ms) = snap.hotkey_to_listening_ms {
+                            self.diag_logger.log(
+                                LogLevel::Info,
+                                "speed",
+                                &format!("按键→进入聆听首帧耗时 {hk_ms:.1} ms"),
+                            );
+                        }
+                    }
+                    if snap.phase == PipelinePhase::Idle {
+                        self.session_display_bounds = None;
                     }
                     if snap.phase == PipelinePhase::Listening {
                         self.warning_dismissed = false;
@@ -2774,43 +2912,71 @@ impl eframe::App for Shell {
             }
         }
 
-        if let Some(exit_ms) = self.launch.exit_after_ms
-            && self.started_at.elapsed() >= Duration::from_millis(exit_ms)
-        {
-            if self.launch.self_test {
+        if let Some(exit_ms) = self.launch.exit_after_ms {
+            let elapsed = self.started_at.elapsed();
+            let limit = Duration::from_millis(exit_ms);
+            if elapsed >= limit {
+                if self.launch.self_test {
+                    eprintln!(
+                        "[LEXVOX-DIAG] final_phase={:?} final_error={:?} last_sm_transition=\"{}\" hotkey_diag={:?}",
+                        self.snapshot.phase,
+                        self.snapshot.error_message,
+                        self.snapshot.last_sm_transition,
+                        self.snapshot.hotkey_diagnostics
+                    );
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            ctx.request_repaint_after(limit.saturating_sub(elapsed));
+        }
+
+        if let (Some(done_at), Some(exit_ms)) = (self.done_at, self.launch.exit_after_done_ms) {
+            let elapsed = done_at.elapsed();
+            let limit = Duration::from_millis(exit_ms);
+            if elapsed >= limit {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            ctx.request_repaint_after(limit.saturating_sub(elapsed));
+        }
+
+        // CLI 演示序列（--demo-done-sequence）：用于自动化截屏留证 空闲隐藏 → 聆听 → 完成气泡(1.2s) → 自动收起隐退
+        if self.launch.demo_done_sequence {
+            let ms = self.started_at.elapsed().as_millis() as u64;
+            let (target_demo, next_edge_ms) = if ms < 800 {
+                (None, Some(800 - ms))
+            } else if ms < 2_200 {
+                (Some(VoiceState::Listening), Some(2_200 - ms))
+            } else if ms < 3_400 {
+                (Some(VoiceState::Done), Some(3_400 - ms))
+            } else {
+                (None, None)
+            };
+            if self.demo_state != target_demo {
+                self.demo_state = target_demo;
                 eprintln!(
-                    "[LEXVOX-DIAG] final_phase={:?} final_error={:?} last_sm_transition=\"{}\" hotkey_diag={:?}",
-                    self.snapshot.phase,
-                    self.snapshot.error_message,
-                    self.snapshot.last_sm_transition,
-                    self.snapshot.hotkey_diagnostics
+                    "[LEXVOX-DEMO] t_ms={ms} state={:?} visible={}",
+                    target_demo.unwrap_or(VoiceState::Idle),
+                    target_demo.is_some()
                 );
             }
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
+            if let Some(wait_ms) = next_edge_ms {
+                ctx.request_repaint_after(Duration::from_millis(wait_ms.max(16)));
+            }
         }
 
-        if let (Some(done_at), Some(exit_ms)) = (self.done_at, self.launch.exit_after_done_ms)
-            && done_at.elapsed() >= Duration::from_millis(exit_ms)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
-
-        if !self.floating_window_configured {
-            self.floating_window_configured = true;
-            platform::configure_floating_window_non_hiding();
-        }
-
-        // 完成态 2.5 秒后自动收起回到 44×44 小体积待机态（若用户提前点 × 则立即收起）
+        // P4 完成气泡约 1.2 秒后自动收起并彻底隐退回到无窗待机态（单次精确唤醒，零轮询空转）
         if self.snapshot.phase == PipelinePhase::Done
             && let Some(deadline) = self.done_auto_collapse_at
         {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 self.done_auto_collapse_at = None;
+                self.session_display_bounds = None;
                 self.pipeline.dismiss_error();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(200));
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
 
@@ -2818,81 +2984,75 @@ impl eframe::App for Shell {
         let state = self.effective_voice_state();
         let live_audio_level = if self.snapshot.phase == PipelinePhase::Listening {
             Some(self.snapshot.audio_level)
+        } else if self.launch.demo_done_sequence && state == VoiceState::Listening {
+            Some(0.45 + 0.35 * (elapsed_secs as f32 * 7.5).sin().abs())
         } else {
             None
         };
         let perm_warning = self.floating_permission_warning();
 
-        // 光标跟随：定期经无障碍接口读取当前目标输入框光标屏幕坐标，将小 mic 窗贴靠光标右侧（绝不抢焦点）
-        let caret_poll_interval = if state == VoiceState::Listening {
-            Duration::from_millis(90)
-        } else {
-            Duration::from_millis(180)
+        // 2026-12-30 最新口径：机器人指示窗绝不跟随光标、零光标轮询，仅在说话时段（聆听/处理/完成气泡/出错）
+        // 于屏幕下方居中避让 Dock 的固定锚点显示；空闲时彻底隐藏不可见（零视觉干扰、零闲置 GPU 唤醒）。
+        let want_visible = floating::should_show_floating_window(state, self.settings_open);
+        let mut floating_out = floating::FloatingOutput {
+            open_settings: false,
+            open_diagnostics: false,
+            open_system_settings: None,
+            cycle_preview_state: false,
+            retry_injection: false,
+            dismiss: false,
+            desired_size: self.current_floating_size,
         };
-        if self.accessibility_permission.is_granted()
-            && self.last_caret_poll.elapsed() >= caret_poll_interval
-        {
-            self.last_caret_poll = Instant::now();
-            let my_pid = std::process::id() as i32;
-            if let Some(target) = query_frontmost_target()
-                && (target.pid != my_pid || self.launch.smoke_textbox)
-                && let Some(rect) = target.caret_rect
-            {
-                self.last_caret_rect = Some(rect);
-            }
-        }
-        if self.accessibility_permission.is_granted() {
-            ctx.request_repaint_after(caret_poll_interval);
-        }
 
-        let floating_out = floating::show(
-            ctx,
-            &floating::FloatingModel {
-                state,
-                anim: self.anim,
-                elapsed_secs,
-                snapshot: &self.snapshot,
-                live_audio_level,
-                permission_warning: perm_warning.as_ref(),
-                model_loading: self.model_loading || self.scanning,
-                model_error_detail: self.model_error_detail.as_deref(),
-                warning_dismissed: self.warning_dismissed,
-            },
-        );
-        if floating_out.desired_size != self.current_floating_size {
-            self.current_floating_size = floating_out.desired_size;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
-                floating_out.desired_size[0],
-                floating_out.desired_size[1],
-            )));
-        }
-
-        // 将小 mic 窗（或提示条）锚定在最新捕获的光标旁并钳制在屏幕可见区域内
-        if let Some(caret) = self.last_caret_rect {
-            let (sw, sh) = platform::primary_screen_size();
-            let [w, h] = self.current_floating_size;
-            // 当 AX 返回整框而非窄光标时，贴靠输入框右上/右侧；窄光标时贴靠光标右侧偏上
-            let anchor_x = if caret.width <= 12.0 {
-                caret.x as f32 + caret.width as f32 + 12.0
-            } else {
-                (caret.x as f32 + caret.width as f32 - w).max(caret.x as f32 + 8.0)
-            };
-            let anchor_y = if caret.height <= 48.0 {
-                caret.y as f32 - 6.0
-            } else {
-                caret.y as f32 + 8.0
-            };
-            let clamped_x = anchor_x.clamp(12.0, (sw - w - 12.0).max(12.0));
-            let clamped_y = anchor_y.clamp(32.0, (sh - h - 16.0).max(32.0));
-            let moved_enough = self.last_floating_pos.is_none_or(|[px, py]| {
-                (px - clamped_x).abs() >= 3.0 || (py - clamped_y).abs() >= 3.0
-            });
-            if moved_enough {
-                self.last_floating_pos = Some([clamped_x, clamped_y]);
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
-                    clamped_x, clamped_y,
+        if want_visible {
+            let bounds = self
+                .session_display_bounds
+                .unwrap_or_else(|| platform::active_display_bounds(None));
+            floating_out = floating::show(
+                ctx,
+                &floating::FloatingModel {
+                    state,
+                    anim: self.anim,
+                    elapsed_secs,
+                    snapshot: &self.snapshot,
+                    live_audio_level,
+                    permission_warning: perm_warning.as_ref(),
+                    model_loading: self.model_loading || self.scanning,
+                    model_error_detail: self.model_error_detail.as_deref(),
+                    warning_dismissed: self.warning_dismissed,
+                    settings_window_open: self.settings_open,
+                },
+            );
+            if floating_out.desired_size != self.current_floating_size {
+                self.current_floating_size = floating_out.desired_size;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                    floating_out.desired_size[0],
+                    floating_out.desired_size[1],
                 )));
             }
+            let [anchor_x, anchor_y] =
+                floating::compute_bottom_center_anchor(self.current_floating_size, bounds);
+            let moved_enough = self.last_floating_pos.is_none_or(|[px, py]| {
+                (px - anchor_x).abs() >= 1.0 || (py - anchor_y).abs() >= 1.0
+            });
+            if moved_enough || !self.floating_visible {
+                self.last_floating_pos = Some([anchor_x, anchor_y]);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
+                    anchor_x, anchor_y,
+                )));
+            }
+            if !self.floating_visible {
+                self.floating_visible = true;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                if !self.floating_window_configured {
+                    self.floating_window_configured = true;
+                    platform::configure_floating_window_non_hiding();
+                }
+            }
+        } else if self.floating_visible {
+            self.floating_visible = false;
+            self.last_floating_pos = None;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
 
         if floating_out.dismiss {
@@ -2929,6 +3089,7 @@ impl eframe::App for Shell {
                 self.warning_dismissed = true;
             }
             self.done_auto_collapse_at = None;
+            self.session_display_bounds = None;
             self.demo_state = None;
             self.voice_state = VoiceState::Idle;
             self.pipeline.dismiss_error();
@@ -2982,12 +3143,24 @@ impl eframe::App for Shell {
             ctx.send_viewport_cmd_to(settings_id, ViewportCommand::Focus);
         }
         if self.settings_open {
-            let viewport = ViewportBuilder::default()
+            let screen = platform::primary_screen_size();
+            let saved = self.config_store.get().general.settings_window_geometry;
+            let desired_size = saved
+                .map(|g| [g.width as f32, g.height as f32])
+                .unwrap_or(settings::SETTINGS_SIZE);
+            let desired_pos = saved
+                .map(|g| [g.x as f32, g.y as f32])
+                .or(Some([200.0, 72.0]));
+            let (clamped_size, clamped_pos) =
+                settings::clamp_settings_geometry(desired_size, desired_pos, screen);
+            let mut viewport = ViewportBuilder::default()
                 .with_title("法锤语音输入法 · LexVox 设置")
                 .with_icon(assets::app_window_icon())
-                .with_position([220.0, 90.0])
-                .with_inner_size(settings::SETTINGS_SIZE)
+                .with_inner_size(clamped_size)
                 .with_min_inner_size(settings::SETTINGS_MIN_SIZE);
+            if let Some(pos) = clamped_pos {
+                viewport = viewport.with_position(pos);
+            }
             ctx.show_viewport_immediate(settings_id, viewport, |ctx, _| {
                 if ctx.input(|i| i.viewport().focused.unwrap_or(false)) && !self.was_any_focused {
                     self.was_any_focused = true;

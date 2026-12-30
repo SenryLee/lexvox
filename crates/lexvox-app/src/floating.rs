@@ -1,9 +1,11 @@
-//! 紧凑型光标跟随麦克风指示窗（A 窗，2026-12-30 形态变更）：
-//! - 取消大预览浮窗，听写与待机态缩减为 44×44 小体积红白像素法槌指示标，随当前输入框光标移动；
-//! - 复用 `assets/design/voice-icon` 五态语义与参数化聆听声波动画；
-//! - 非聆听展开态（出错、已完成、权限/模型告警）提供明确可点的 `×` 关闭按钮（命中区 24×24，与「设置」区分离），
-//!   点击即收起回待机并将错误信息转入设置页诊断区留痕；
-//! - 聆听态隐藏 `×` 按钮防止说话期间误关（聆听中通过触发键停录或 Esc 取消）。
+//! 底部居中说话时段像素小机器人指示窗（A 窗，2026-12-30 最新口径纠正）：
+//! - **不跟随光标、闲置完全隐藏**：仅在按下触发键进入聆听、处理中、完成气泡弹出（约 1.2 秒）或出错期间显示，
+//!   回到待机态后整窗隐藏不可见，零闲置视觉干扰、零光标轮询耗电；
+//! - **固定屏幕下方居中锚点**：置于开始聆听时聚焦窗口所在显示器的底部居中偏上（默认距屏幕底边 `96px` 避让 Dock），
+//!   单次会话内位置稳定绝不漂移；
+//! - **血统形象与贴身气泡**：以 `assets/design/logo/a-mascot.svg` 红白像素法槌机器人为本体（44×44），
+//!   完成反馈改为贴着机器人弹出的「完成」气泡（约 1.2s 自动收起并隐退，不再单独开完成窗口）；
+//!   错误气泡同样贴机器人、宽度封顶自动换行且可点 `×` 关闭（设置窗在前台时错误改走设置页顶部横幅不遮挡控件）。
 
 use crate::{
     platform::SystemSettingsPane,
@@ -13,18 +15,55 @@ use crate::{
 use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand};
 use lexvox_core::PipelineSnapshot;
 
-/// 待机/聆听/处理中：44×44 小体积麦克风指示窗（在 24–48px 克制尺寸范围内）。
+/// 待机/聆听/处理中：44×44 像素小机器人指示窗（24–48px 克制尺寸范围）。
 pub const FLOATING_MIC_SIZE: [f32; 2] = [44.0, 44.0];
 /// 兼容保留别名（默认初始尺寸）。
 pub const FLOATING_SIZE: [f32; 2] = FLOATING_MIC_SIZE;
-/// 模型冷加载中轻量胶囊。
-pub const FLOATING_LOADING_SIZE: [f32; 2] = [132.0, 40.0];
-/// 完成态紧凑确认胶囊（含可点 × 关闭按钮）。
-pub const FLOATING_DONE_SIZE: [f32; 2] = [116.0, 40.0];
-/// 权限缺失提示紧凑条（含可点 × 关闭按钮）。
-pub const FLOATING_WARN_SIZE: [f32; 2] = [356.0, 120.0];
-/// 出错态紧凑提示条（展示真实原因 + 重试/设置/× 关闭，与「设置」不打架）。
-pub const FLOATING_ERROR_SIZE: [f32; 2] = [376.0, 138.0];
+/// 模型冷加载中贴机器人轻量气泡。
+pub const FLOATING_LOADING_SIZE: [f32; 2] = [132.0, 44.0];
+/// 完成态贴机器人紧凑「完成」气泡（约 1.2s 自动收起并隐退，不再单独开完成窗口，P4）。
+pub const FLOATING_DONE_SIZE: [f32; 2] = [108.0, 44.0];
+/// 权限缺失提示气泡（宽度封顶自动换行 + 可点 × 关闭按钮）。
+pub const FLOATING_WARN_SIZE: [f32; 2] = [360.0, 128.0];
+/// 出错态贴机器人气泡（展示真实原因自动换行 + 重试/设置/× 关闭，与「设置」不打架）。
+pub const FLOATING_ERROR_SIZE: [f32; 2] = [380.0, 142.0];
+/// 完成气泡自动收起延时（秒，P4 口径约 1.2 秒）。
+pub const DONE_BUBBLE_AUTO_HIDE_SECS: f64 = 1.2;
+/// 固定底部居中锚点距屏幕下沿的安全避让像素（避让 macOS Dock / Windows 任务栏，默认 96 logical px）。
+pub const BOTTOM_ANCHOR_CLEARANCE_PX: f32 = 96.0;
+
+/// 判断浮窗当前是否应该可见（2026-12-30 最新口径：空闲时完全隐藏，仅在说话/处理/完成气泡/出错时显示）。
+pub fn should_show_floating_window(state: VoiceState, settings_window_open: bool) -> bool {
+    match state {
+        VoiceState::Listening | VoiceState::Processing | VoiceState::Done => true,
+        VoiceState::Error => !settings_window_open,
+        VoiceState::Idle => false,
+    }
+}
+
+/// 计算屏幕下方居中偏上的固定锚点（避让 Dock 与顶部菜单栏，适配多显示器，纯函数便于单测）。
+pub fn compute_bottom_center_anchor(
+    win_size: [f32; 2],
+    display_bounds: (f32, f32, f32, f32),
+) -> [f32; 2] {
+    let (dx, dy, dw, dh) = (
+        display_bounds.0,
+        display_bounds.1,
+        display_bounds.2.max(320.0),
+        display_bounds.3.max(240.0),
+    );
+    let [w, h] = win_size;
+    let margin_x = 12.0_f32;
+    let margin_top = 32.0_f32;
+
+    let x = dx + ((dw - w) * 0.5).max(margin_x);
+    let y = dy + dh - BOTTOM_ANCHOR_CLEARANCE_PX - h;
+
+    [
+        x.clamp(dx + margin_x, (dx + dw - w - margin_x).max(dx + margin_x)),
+        y.clamp(dy + margin_top, (dy + dh - h - 16.0).max(dy + margin_top)),
+    ]
+}
 
 /// 悬浮窗显式权限/热键缺失告警条（绝不静默伪装成正常待机）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +84,8 @@ pub struct FloatingModel<'a> {
     pub model_loading: bool,
     pub model_error_detail: Option<&'a str>,
     pub warning_dismissed: bool,
+    /// 设置窗当前在前台打开时，错误与权限告警改走设置页顶部横幅，避免浮窗压顶遮挡设置控件（P2）。
+    pub settings_window_open: bool,
 }
 
 pub struct FloatingOutput {
@@ -76,14 +117,16 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
         ctx.request_repaint_after(model.anim.frame_interval());
     }
 
-    let show_perm_banner = model.state == VoiceState::Idle
+    let show_perm_banner = !model.settings_window_open
+        && model.state == VoiceState::Idle
         && !model.warning_dismissed
         && model.permission_warning.is_some();
-    let show_loading_pill = model.state == VoiceState::Idle
+    let show_loading_pill = !model.settings_window_open
+        && model.state == VoiceState::Idle
         && model.model_loading
         && !show_perm_banner;
     let show_done_pill = model.state == VoiceState::Done;
-    let show_error_card = model.state == VoiceState::Error;
+    let show_error_card = !model.settings_window_open && model.state == VoiceState::Error;
 
     let desired_size = if show_error_card {
         FLOATING_ERROR_SIZE
@@ -146,9 +189,9 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
             )
             .show(ctx, |ui| {
                 let full_rect = ui.max_rect();
-                let icon_size = Vec2::splat(28.0);
+                let icon_size = Vec2::splat(32.0);
                 let icon_rect = Rect::from_center_size(full_rect.center(), icon_size);
-                voice_icon::paint_voice_icon_with_level(
+                voice_icon::paint_robot_mascot_with_level(
                     ui.painter(),
                     icon_rect,
                     model.state,
@@ -189,7 +232,53 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
         return output;
     }
 
-    // 2. 轻量胶囊 / 出错与告警提示条（含明确可点 × 关闭按钮，命中区 24×24，与「设置」分区隔离）
+    // 1.5 完成态：贴着小机器人本体弹出的紧凑「完成」气泡（P4：不单独开完成窗口，约 1.2s 自动收起）
+    if show_done_pill {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::same(0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // 左侧：44×44 小机器人本体（开心表情 ^ ^ + 欢呼双手）
+                    egui::Frame::new()
+                        .fill(theme::BG_FLOATING)
+                        .stroke(Stroke::new(1.2, theme::STATUS_GOOD_FG.linear_multiply(0.65)))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(5))
+                        .show(ui, |ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                            voice_icon::paint_robot_mascot_with_level(
+                                ui.painter(),
+                                r,
+                                VoiceState::Done,
+                                model.anim,
+                                model.elapsed_secs,
+                                None,
+                            );
+                        });
+                    // 右侧：贴合机器人的「完成」对话气泡
+                    egui::Frame::new()
+                        .fill(theme::STATUS_GOOD_BG)
+                        .stroke(Stroke::new(1.0, theme::STATUS_GOOD_FG.linear_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(theme::text_semibold("完成", 12.0, theme::STATUS_GOOD_FG));
+                        });
+                });
+                let click = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("done-bubble-dismiss"),
+                    Sense::click(),
+                );
+                if click.clicked() {
+                    output.dismiss = true;
+                }
+            });
+        return output;
+    }
+
+    // 2. 轻量加载气泡 / 贴机器人出错与告警气泡（宽度封顶自动换行 + 大命中区 × 关闭按钮）
     let (bg_fill, border_stroke, radius) = if show_error_card {
         (
             theme::BG_FLOATING,
@@ -227,8 +316,8 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
 
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    voice_icon::paint_voice_icon_with_level(
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    voice_icon::paint_robot_mascot_with_level(
                         ui.painter(),
                         icon_rect,
                         if show_loading_pill {
@@ -457,7 +546,7 @@ fn render_warning_body(
             ui.set_width(ui.available_width());
             ui.add(
                 egui::Label::new(theme::text_regular(
-                    truncate_tail(&warn.message, 84),
+                    &warn.message,
                     11.5,
                     theme::STATUS_WARN_FG,
                 ))
@@ -530,5 +619,27 @@ mod tests {
             "民法典第三百五十六条"
         );
         assert_eq!(truncate_tail("中华人民共和国民法典", 5), "…国民法典");
+    }
+
+    #[test]
+    fn bottom_center_anchor_clears_dock_and_visibility_hides_in_idle() {
+        // 1. 空闲态必须完全隐藏；说话/处理/完成气泡显示；出错态仅在设置窗未打开时弹浮窗
+        assert!(!should_show_floating_window(VoiceState::Idle, false));
+        assert!(!should_show_floating_window(VoiceState::Idle, true));
+        assert!(should_show_floating_window(VoiceState::Listening, false));
+        assert!(should_show_floating_window(VoiceState::Processing, false));
+        assert!(should_show_floating_window(VoiceState::Done, false));
+        assert!(should_show_floating_window(VoiceState::Error, false));
+        assert!(!should_show_floating_window(VoiceState::Error, true));
+
+        // 2. 主屏 1512×982：底部居中，距底边留足 BOTTOM_ANCHOR_CLEARANCE_PX (96px) 避让 Dock
+        let main = compute_bottom_center_anchor(FLOATING_MIC_SIZE, (0.0, 0.0, 1512.0, 982.0));
+        assert!((main[0] - (1512.0 - 44.0) * 0.5).abs() < 0.5);
+        assert!((main[1] - (982.0 - BOTTOM_ANCHOR_CLEARANCE_PX - 44.0)).abs() < 0.5);
+
+        // 3. 多显示器副屏（位于主屏右侧 x=1512, 1920×1080）：锚定在副屏底部居中
+        let ext = compute_bottom_center_anchor(FLOATING_DONE_SIZE, (1512.0, 0.0, 1920.0, 1080.0));
+        assert!((ext[0] - (1512.0 + (1920.0 - FLOATING_DONE_SIZE[0]) * 0.5)).abs() < 0.5);
+        assert!((ext[1] - (1080.0 - BOTTOM_ANCHOR_CLEARANCE_PX - FLOATING_DONE_SIZE[1])).abs() < 0.5);
     }
 }

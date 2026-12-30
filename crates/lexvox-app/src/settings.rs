@@ -21,12 +21,43 @@ use lexvox_models::{ModelDirs, Package, Reason, Row, Status};
 use lexvox_store::{
     ActivationModeSetting, AppConfig, AuditRecord, BiasStrength, CacheEntry, CacheUsage,
     FloatingDisplayMode, ImportMode, InjectionMode, LexiconScope, LogLevel, NumberNormMode,
-    StoreDirs, TriggerKeySetting, UserLexiconEntry, format_bytes, resolve_cache_dir,
+    SpokenPolishStrength, StoreDirs, TriggerKeySetting, UserLexiconEntry, format_bytes,
+    resolve_cache_dir,
 };
 use std::path::PathBuf;
 
-pub const SETTINGS_SIZE: [f32; 2] = [960.0, 720.0];
-pub const SETTINGS_MIN_SIZE: [f32; 2] = [740.0, 540.0];
+pub const SETTINGS_SIZE: [f32; 2] = [960.0, 660.0];
+pub const SETTINGS_MIN_SIZE: [f32; 2] = [800.0, 540.0];
+
+/// 将设置窗期望尺寸与位置严格夹取到当前屏幕可见区域内（P2，避让顶部菜单栏与底部 Dock，防止四角裁切）。
+pub fn clamp_settings_geometry(
+    desired_size: [f32; 2],
+    desired_pos: Option<[f32; 2]>,
+    screen: (f32, f32),
+) -> ([f32; 2], Option<[f32; 2]>) {
+    let (sw, sh) = (screen.0.max(640.0), screen.1.max(480.0));
+    let dock_clearance = 108.0_f32;
+    let top_clearance = 36.0_f32;
+    let max_w = (sw - 32.0).max(600.0);
+    let max_h = (sh - top_clearance - dock_clearance).max(460.0);
+    let min_w = SETTINGS_MIN_SIZE[0].min(max_w);
+    let min_h = SETTINGS_MIN_SIZE[1].min(max_h);
+    let w = desired_size[0].clamp(min_w, max_w);
+    let h = desired_size[1].clamp(min_h, max_h);
+    let max_y = (sh - h - dock_clearance).max(top_clearance);
+    let pos = Some(match desired_pos {
+        Some([x, y]) => [
+            x.clamp(12.0, (sw - w - 12.0).max(12.0)),
+            y.clamp(top_clearance, max_y),
+        ],
+        None => [
+            ((sw - w) * 0.5).max(12.0),
+            (top_clearance + ((sh - top_clearance - dock_clearance - h) * 0.5).max(0.0))
+                .clamp(top_clearance, max_y),
+        ],
+    });
+    ([w, h], pos)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -103,6 +134,7 @@ pub enum SettingAction {
     SetLaunchAtLogin(bool),
     RefreshPermissions,
     RequestMicrophonePermission,
+    DismissActiveNotice,
     RequestInputMonitoringPermission,
     RequestAccessibilityPermission,
     OpenSystemSettings(SystemSettingsPane),
@@ -260,8 +292,13 @@ pub struct SettingsModel<'a> {
     pub last_self_test: Option<&'a SyntheticFnTestReport>,
     pub captured_target_summary: &'a str,
     pub streaming_revision_count: u64,
+    pub streaming_retyped_chars: usize,
+    pub hotkey_to_listening_ms: Option<f64>,
+    pub caret_anchor_summary: &'a str,
     pub stream_guard_notice: Option<&'a str>,
     pub dismissed_errors: &'a [String],
+    /// 设置窗在前台打开时承接浮窗路由过来的活跃错误/告警横幅（P2，避免浮窗压顶）。
+    pub active_notice: Option<(String, String, bool, Option<SystemSettingsPane>)>,
     pub audio_status_text: &'a str,
     pub mic_permission: MicPermissionStatus,
     pub input_monitoring_trusted: bool,
@@ -445,7 +482,35 @@ pub fn show(ctx: &egui::Context, model: &mut SettingsModel<'_>) -> Vec<SettingAc
                     theme::STATUS_WARN_BG,
                 );
             }
-            ui.add_space(16.0);
+            if let Some((badge, body, is_error, pane)) = &model.active_notice {
+                ui.add_space(10.0);
+                let (bg, fg) = if *is_error {
+                    (theme::STATUS_BAD_BG, theme::STATUS_BAD_FG)
+                } else {
+                    (theme::STATUS_WARN_BG, theme::STATUS_WARN_FG)
+                };
+                theme::notice_frame(bg, fg).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        theme::tag_pill(ui, badge, fg, theme::BG_MAIN);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::compact_button(ui, "× 关闭", false, true).clicked() {
+                                actions.push(SettingAction::DismissActiveNotice);
+                            }
+                            if let Some(target_pane) = pane
+                                && theme::compact_button(ui, "前往系统设置", true, true).clicked()
+                            {
+                                actions.push(SettingAction::OpenSystemSettings(*target_pane));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(theme::text_regular(body, theme::FONT_CAPTION, fg)).wrap(),
+                    );
+                });
+            }
+            ui.add_space(14.0);
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -885,36 +950,149 @@ fn page_listen(
         });
     });
 
-    // 若全局热键 Tap 未建成、缺监听权限或被禁用，在聆听页顶部醒目提示并给一键跳转（绝不静默失效）
-    if !(model.hotkey_diagnostics.simulated_only
-        || model.hotkey_diagnostics.is_effectively_active())
-    {
-        ui.add_space(10.0);
-        theme::notice_frame(theme::STATUS_BAD_BG, theme::STATUS_BAD_FG).show(ui, |ui| {
+    // P1 统一单页权限清单（严格按：麦克风 → 辅助功能 → 输入监控 排序，实时状态 + 明确影响 + 一键深链 + 旧 CDHash 残留指引）
+    if !cfg!(windows) {
+        ui.add_space(12.0);
+        let mic_ok = model.mic_permission == MicPermissionStatus::Authorized;
+        let ax_ok = model.accessibility_permission.is_granted();
+        let im_ok = model.input_monitoring_trusted;
+        let all_three_ok = mic_ok && ax_ok && im_ok;
+        let stale_cdhash_suspected =
+            (model.hotkey_diagnostics.tap_created && !im_ok) || (mic_ok && (!ax_ok || !im_ok));
+
+        ui.label(theme::text_semibold(
+            "系统权限清单（三步一次就绪）",
+            theme::FONT_BODY,
+            theme::TEXT_PRIMARY,
+        ));
+        ui.add_space(6.0);
+        theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let err_msg = model
-                    .hotkey_diagnostics
-                    .last_error
-                    .as_deref()
-                    .unwrap_or("全局热键监听（CGEventTap）尚未建立，按 Fn 键暂时不会生效。");
-                ui.label(theme::text_regular(
-                    err_msg,
-                    theme::FONT_CONTROL,
-                    theme::STATUS_BAD_FG,
-                ));
-                if !cfg!(windows)
-                    && !model.input_monitoring_trusted
-                    && theme::compact_button(ui, "打开输入监控设置", true, true).clicked()
-                {
-                    actions.push(SettingAction::OpenSystemSettings(
-                        SystemSettingsPane::InputMonitoring,
-                    ));
+                if all_three_ok {
+                    theme::tag_pill(ui, "三项权限已全部就绪", theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG);
+                } else {
+                    theme::tag_pill(ui, "仍有权限待勾选", theme::STATUS_WARN_FG, theme::STATUS_WARN_BG);
                 }
-                if theme::compact_button(ui, "查看诊断", false, true).clicked() {
-                    *model.tab = Tab::Advanced;
+                ui.label(theme::text_regular(
+                    "按顺序确认以下三项即可全链路使用；ad-hoc 签名升级新版本后系统会重验签名。",
+                    theme::FONT_CAPTION,
+                    theme::TEXT_SECONDARY,
+                ));
+                if theme::compact_button(ui, "刷新状态", false, true).clicked() {
+                    actions.push(SettingAction::RefreshPermissions);
                 }
             });
+            ui.add_space(8.0);
+
+            // 1. 麦克风
+            setting_row(
+                ui,
+                "1. 麦克风权限",
+                Some("未授权影响：按触发键无法采集人声，语音识别将立即报错。"),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (lbl, fg, bg) = if mic_ok {
+                            ("已授权", theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG)
+                        } else {
+                            (model.mic_permission.label(), theme::STATUS_BAD_FG, theme::STATUS_BAD_BG)
+                        };
+                        theme::tag_pill(ui, lbl, fg, bg);
+                        if !mic_ok {
+                            if model.mic_permission == MicPermissionStatus::NotDetermined
+                                && theme::compact_button(ui, "请求权限", true, true).clicked()
+                            {
+                                actions.push(SettingAction::RequestMicrophonePermission);
+                            }
+                            if theme::compact_button(ui, "打开麦克风设置", false, true).clicked() {
+                                actions.push(SettingAction::OpenSystemSettings(
+                                    SystemSettingsPane::Microphone,
+                                ));
+                            }
+                        }
+                    });
+                },
+            );
+            row_divider(ui);
+
+            // 2. 辅助功能
+            setting_row(
+                ui,
+                "2. 辅助功能权限",
+                Some("未授权影响：无法向目标输入框光标处流式直入文字，定稿后将降级暂存剪贴板。"),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (lbl, fg, bg) = if ax_ok {
+                            ("已授权", theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG)
+                        } else {
+                            ("未授权", theme::STATUS_BAD_FG, theme::STATUS_BAD_BG)
+                        };
+                        theme::tag_pill(ui, lbl, fg, bg);
+                        if !ax_ok
+                            && theme::compact_button(ui, "登记并打开辅助功能", true, true)
+                                .clicked()
+                        {
+                            actions.push(SettingAction::RequestAccessibilityPermission);
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::Accessibility,
+                            ));
+                        }
+                    });
+                },
+            );
+            row_divider(ui);
+
+            // 3. 输入监控
+            setting_row(
+                ui,
+                "3. 输入监控权限",
+                Some("未授权影响：在其他应用中按 Fn / 备用键会被系统拦截，全局热键无响应。"),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (lbl, fg, bg) = if im_ok {
+                            ("已授权", theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG)
+                        } else if model.hotkey_diagnostics.tap_created {
+                            ("疑似旧签名残留", theme::STATUS_WARN_FG, theme::STATUS_WARN_BG)
+                        } else {
+                            ("未授权", theme::STATUS_BAD_FG, theme::STATUS_BAD_BG)
+                        };
+                        theme::tag_pill(ui, lbl, fg, bg);
+                        if !im_ok
+                            && theme::compact_button(ui, "打开输入监控设置", true, true).clicked()
+                        {
+                            actions.push(SettingAction::RequestInputMonitoringPermission);
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::InputMonitoring,
+                            ));
+                        }
+                    });
+                },
+            );
+
+            // 识别旧 CDHash 残留状态并给出完整换行分步指引（绝不截断）
+            if stale_cdhash_suspected {
+                ui.add_space(8.0);
+                theme::notice_frame(theme::STATUS_WARN_BG, theme::STATUS_WARN_FG).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(theme::text_semibold(
+                            "升级覆盖后若系统列表已勾选仍报未授权（旧版 CDHash 残留）：",
+                            theme::FONT_CAPTION,
+                            theme::STATUS_WARN_FG,
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(theme::text_regular(
+                            "① 在「辅助功能 / 输入监控」列表中选中旧的「LexVox」条目，点左下角「−」彻底移除；\n② 点「＋」重新添加「应用程序 → LexVox.app」并保持勾选；\n③ 完全退出并重新启动 LexVox 即可生效。",
+                            theme::FONT_CAPTION,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .wrap(),
+                    );
+                });
+            }
         });
     }
 
@@ -1758,7 +1936,80 @@ fn page_lexicon(
         }
     });
 
-    // 2. 自定义词条管理（新增 / 编辑 / 删除 / 启停 / 优先级排序）
+    // 2. 口语整理与上屏前处理（每项可独立开关，关闭即直通）
+    section_heading(ui, "口语整理与上屏前处理（每项可独立开关，关闭即直通）");
+    card(ui, |ui| {
+        setting_row(
+            ui,
+            "口语整理强度",
+            Some("保守清理句首/句中填充词（嗯/呃/那个/就是说）、口吃叠字与重复短语，保护法律词条与条号。推荐「轻度」。"),
+            |ui| {
+                if theme::segmented_control(
+                    ui,
+                    &mut model.config.lexicon.spoken_polish_strength,
+                    &[
+                        (SpokenPolishStrength::Off, "关闭"),
+                        (SpokenPolishStrength::Light, "轻度（推荐）"),
+                        (SpokenPolishStrength::Standard, "标准"),
+                    ],
+                ) {
+                    model.config.lexicon.filler_removal_enabled =
+                        model.config.lexicon.spoken_polish_strength != SpokenPolishStrength::Off;
+                    actions.push(SettingAction::SaveLexiconConfig);
+                }
+            },
+        );
+        row_divider(ui);
+        setting_row(ui, "法律同音/近音纠错", None, |ui| {
+            if theme::toggle_switch(ui, &mut model.config.lexicon.homophone_correction_enabled)
+                .changed()
+            {
+                actions.push(SettingAction::SaveLexiconConfig);
+            }
+        });
+        row_divider(ui);
+        setting_row(ui, "英文专名别名纠错", None, |ui| {
+            if theme::toggle_switch(ui, &mut model.config.lexicon.alias_correction_enabled)
+                .changed()
+            {
+                actions.push(SettingAction::SaveLexiconConfig);
+            }
+        });
+        row_divider(ui);
+        setting_row(
+            ui,
+            "短词保护",
+            Some("2 字常见日常词（如「方法」「权利」）默认不纠，防止日常句误伤。"),
+            |ui| {
+                if theme::toggle_switch(ui, &mut model.config.lexicon.short_word_protection)
+                    .changed()
+                {
+                    actions.push(SettingAction::SaveLexiconConfig);
+                }
+            },
+        );
+        row_divider(ui);
+        setting_row(
+            ui,
+            "数字格式处理",
+            Some("默认保文书原貌并将法律条号「第356条」还原为「第三百五十六条」；日期/案号/金额不改。"),
+            |ui| {
+                if theme::segmented_control(
+                    ui,
+                    &mut model.config.lexicon.number_mode,
+                    &[
+                        (NumberNormMode::PreserveLegal, "保文书原貌"),
+                        (NumberNormMode::Off, "关闭直通"),
+                        (NumberNormMode::ArabicDigits, "转阿拉伯数字"),
+                    ],
+                ) {
+                    actions.push(SettingAction::SaveLexiconConfig);
+                }
+            },
+        );
+    });
+
+    // 3. 自定义词条管理（新增 / 编辑 / 删除 / 启停 / 优先级排序）
     section_heading(ui, "自定义词条（优先级高于内置法律词库，修改后下一句即生效）");
     card(ui, |ui| {
         egui::Frame::new()
@@ -2126,71 +2377,6 @@ fn page_lexicon(
                 }
             });
         }
-    });
-
-    // 6. 上屏前处理开关
-    section_heading(ui, "上屏前处理（每项可独立开关，关闭即直通）");
-    card(ui, |ui| {
-        setting_row(ui, "法律同音/近音纠错", None, |ui| {
-            if theme::toggle_switch(ui, &mut model.config.lexicon.homophone_correction_enabled)
-                .changed()
-            {
-                actions.push(SettingAction::SaveLexiconConfig);
-            }
-        });
-        row_divider(ui);
-        setting_row(ui, "英文专名别名纠错", None, |ui| {
-            if theme::toggle_switch(ui, &mut model.config.lexicon.alias_correction_enabled)
-                .changed()
-            {
-                actions.push(SettingAction::SaveLexiconConfig);
-            }
-        });
-        row_divider(ui);
-        setting_row(
-            ui,
-            "短词保护",
-            Some("2 字常见日常词（如「方法」「权利」）默认不纠，防止日常句误伤。"),
-            |ui| {
-                if theme::toggle_switch(ui, &mut model.config.lexicon.short_word_protection)
-                    .changed()
-                {
-                    actions.push(SettingAction::SaveLexiconConfig);
-                }
-            },
-        );
-        row_divider(ui);
-        setting_row(
-            ui,
-            "去除口头语",
-            Some("去掉「嗯、」「啊、」「那个、」等语气词（默认关）。"),
-            |ui| {
-                if theme::toggle_switch(ui, &mut model.config.lexicon.filler_removal_enabled)
-                    .changed()
-                {
-                    actions.push(SettingAction::SaveLexiconConfig);
-                }
-            },
-        );
-        row_divider(ui);
-        setting_row(
-            ui,
-            "数字格式处理",
-            Some("默认保文书原貌并将法律条号「第356条」还原为「第三百五十六条」；日期/案号/金额不改。"),
-            |ui| {
-                if theme::segmented_control(
-                    ui,
-                    &mut model.config.lexicon.number_mode,
-                    &[
-                        (NumberNormMode::PreserveLegal, "保文书原貌"),
-                        (NumberNormMode::Off, "关闭直通"),
-                        (NumberNormMode::ArabicDigits, "转阿拉伯数字"),
-                    ],
-                ) {
-                    actions.push(SettingAction::SaveLexiconConfig);
-                }
-            },
-        );
     });
 }
 
@@ -3254,9 +3440,16 @@ fn page_advanced(
                     ),
                     format!("最近状态机迁移：{}", model.last_sm_transition),
                     format!(
-                        "最近捕获目标：{}（本会话流式修订 {} 次）",
-                        model.captured_target_summary, model.streaming_revision_count
+                        "最近捕获目标：{}（流式修订 {} 次，重打 {} 字，首响应 {}）",
+                        model.captured_target_summary,
+                        model.streaming_revision_count,
+                        model.streaming_retyped_chars,
+                        model
+                            .hotkey_to_listening_ms
+                            .map(|ms| format!("{ms:.1} ms"))
+                            .unwrap_or_else(|| "暂无".to_owned()),
                     ),
+                    format!("小机器人锚定位置（底部居中固定）：{}", model.caret_anchor_summary),
                     format!(
                         "触发配置：主键={} | 备用={} | 模式={} | FnLock反转自适应={}",
                         model.config.listen.primary_key.label(),
@@ -3822,6 +4015,16 @@ mod tests {
     fn nav_groups_cover_all_nine_prototype_tabs() {
         let count: usize = NAV_GROUPS.iter().map(|(_, tabs)| tabs.len()).sum();
         assert_eq!(count, 9);
+    }
+
+    #[test]
+    fn settings_geometry_clamps_to_screen_visible_area() {
+        let (sz, pos) = clamp_settings_geometry([1200.0, 900.0], Some([1000.0, 800.0]), (1280.0, 800.0));
+        assert!(sz[0] <= 1280.0 - 32.0);
+        assert!(sz[1] <= 800.0 - 64.0);
+        let p = pos.unwrap();
+        assert!(p[0] >= 12.0 && p[0] + sz[0] <= 1280.0 - 12.0 + 0.1);
+        assert!(p[1] >= 32.0 && p[1] + sz[1] <= 800.0 - 16.0 + 0.1);
     }
 
     #[test]

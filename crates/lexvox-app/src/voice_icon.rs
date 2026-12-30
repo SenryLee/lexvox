@@ -246,6 +246,194 @@ pub fn paint_voice_icon_with_level(
     }
 }
 
+/// 基于 `assets/design/logo/a-mascot.svg` 血统的五态像素红白法槌小机器人（P4，32–48px 下清晰可辨）。
+///
+/// 严格复用母本色板（深酒红描边 `#521525`、朱红主体 `#ED333B`/`#C91F32`、暖白高光 `#FFF3D9`/`#FFFCF2`、
+/// 亮红腮红 `#FF6960`），五态表情语义分明：
+/// - `Idle`：红白法槌头 + 十字眼 `+ +` + 站立红靴，偶发轻眨眼；
+/// - `Listening`：声波侧耳律动 + 1 格轻微弹跳节奏（随音频平滑电平调制）；
+/// - `Processing`：思考斜视眼神 + 脑门三点脉冲；
+/// - `Done`：开心弯月眼 `^ ^` + 双手高举欢呼 + 顶部亮星；
+/// - `Error`：警示 `× ×` 眼 + 红闪叹号。
+pub fn paint_robot_mascot_with_level(
+    painter: &egui::Painter,
+    rect: Rect,
+    state: VoiceState,
+    anim: VoiceAnimConfig,
+    elapsed_secs: f64,
+    audio_level: Option<f32>,
+) {
+    const OUTLINE: Color32 = Color32::from_rgb(0x52, 0x15, 0x25);
+    const SHADOW: Color32 = Color32::from_rgb(0x98, 0x19, 0x32);
+    const MID_RED: Color32 = Color32::from_rgb(0xC9, 0x1F, 0x32);
+    const BRIGHT_RED: Color32 = Color32::from_rgb(0xED, 0x33, 0x3B);
+    const BLUSH: Color32 = Color32::from_rgb(0xFF, 0x69, 0x60);
+    const CREAM: Color32 = Color32::from_rgb(0xFF, 0xF3, 0xD9);
+    const CREAM_SHADE: Color32 = Color32::from_rgb(0xE8, 0xBB, 0xA0);
+    const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFC, 0xF2);
+
+    let ppp = painter.ctx().pixels_per_point();
+    let side = rect.width().min(rect.height());
+    let cell = ((side * ppp) / 24.0).floor().max(1.0) / ppp;
+    let total = cell * 24.0;
+    let origin = Pos2::new(
+        ((rect.center().x - total * 0.5) * ppp).round() / ppp,
+        ((rect.center().y - total * 0.5) * ppp).round() / ppp,
+    );
+
+    // 聆听态低帧率轻微律动（最多上下 1 像素格，不抢眼）
+    let bob: i32 = match state {
+        VoiceState::Listening => {
+            let f = anim.listening_frame(elapsed_secs);
+            if matches!(f % 6, 1 | 2) { -1 } else { 0 }
+        }
+        VoiceState::Done => -1,
+        _ => 0,
+    };
+
+    let dot = |x: i32, y: i32, w: i32, h: i32, color: Color32| {
+        let min = origin + Vec2::new(x as f32 * cell, (y + bob) as f32 * cell);
+        let size = Vec2::new(w as f32 * cell, h as f32 * cell);
+        painter.rect_filled(Rect::from_min_size(min, size), 0.0, color);
+    };
+
+    // 地面轻影（不随弹跳移动）
+    let shadow_min = origin + Vec2::new(5.0 * cell, 22.0 * cell);
+    painter.rect_filled(
+        Rect::from_min_size(shadow_min, Vec2::new(14.0 * cell, 1.0 * cell)),
+        0.0,
+        Color32::from_rgba_unmultiplied(0x52, 0x15, 0x25, 42),
+    );
+
+    // 1. 双腿与红白靴子（y=18..22）
+    dot(7, 18, 4, 4, OUTLINE);
+    dot(13, 18, 4, 4, OUTLINE);
+    dot(8, 18, 2, 2, CREAM);
+    dot(14, 18, 2, 2, CREAM);
+    dot(7, 20, 4, 2, BRIGHT_RED);
+    dot(13, 20, 4, 2, BRIGHT_RED);
+    dot(8, 21, 3, 1, CREAM);
+    dot(14, 21, 3, 1, CREAM);
+
+    // 2. 红白法袍躯干与领结（y=13..18）
+    dot(7, 13, 10, 6, OUTLINE);
+    dot(8, 14, 8, 4, BRIGHT_RED);
+    dot(8, 17, 8, 1, SHADOW);
+    dot(9, 14, 6, 2, CREAM);
+    dot(11, 14, 2, 2, OUTLINE); // 小领结
+
+    // 3. 左右红白机械手（完成态欢呼高举，其余态垂于身侧）
+    if state == VoiceState::Done {
+        dot(3, 11, 4, 4, OUTLINE);
+        dot(4, 12, 2, 2, BRIGHT_RED);
+        dot(4, 11, 2, 1, CREAM);
+        dot(17, 11, 4, 4, OUTLINE);
+        dot(18, 12, 2, 2, BRIGHT_RED);
+        dot(18, 11, 2, 1, CREAM);
+    } else {
+        dot(4, 14, 3, 5, OUTLINE);
+        dot(5, 15, 2, 2, CREAM);
+        dot(5, 17, 2, 1, BRIGHT_RED);
+        dot(17, 14, 3, 5, OUTLINE);
+        dot(17, 15, 2, 2, CREAM);
+        dot(17, 17, 2, 1, BRIGHT_RED);
+    }
+
+    // 4. 标志性法槌头主体（y=3..13，x=4..20）与左右槌端盖
+    dot(5, 3, 14, 10, OUTLINE);
+    dot(6, 4, 12, 8, CREAM);
+    dot(6, 11, 12, 1, CREAM_SHADE);
+    dot(6, 5, 12, 6, MID_RED);
+    dot(7, 5, 10, 5, BRIGHT_RED);
+    dot(7, 5, 6, 1, BLUSH); // 顶部像素高光
+
+    // 左右法槌端盖（a-mascot.svg cap-left / cap-right）
+    dot(3, 2, 3, 11, OUTLINE);
+    dot(4, 3, 1, 9, CREAM);
+    dot(4, 4, 1, 7, BRIGHT_RED);
+    dot(2, 5, 1, 5, OUTLINE);
+
+    dot(18, 2, 3, 11, OUTLINE);
+    dot(19, 3, 1, 9, CREAM);
+    dot(19, 4, 1, 7, BRIGHT_RED);
+    dot(21, 5, 1, 5, OUTLINE);
+
+    // 5. 五态专属眼神、腮红与周边反馈
+    match state {
+        VoiceState::Idle => {
+            // 偶发轻眨眼（每 5.5 秒眨眼 150ms）
+            let blink = (elapsed_secs % 5.5) > 5.35;
+            if blink {
+                dot(8, 8, 3, 1, WHITE);
+                dot(13, 8, 3, 1, WHITE);
+            } else {
+                // 母本十字眼 + +
+                dot(9, 6, 1, 3, WHITE);
+                dot(8, 7, 3, 1, WHITE);
+                dot(14, 6, 1, 3, WHITE);
+                dot(13, 7, 3, 1, WHITE);
+            }
+            dot(7, 9, 2, 1, BLUSH);
+            dot(15, 9, 2, 1, BLUSH);
+            dot(11, 9, 2, 1, OUTLINE);
+        }
+        VoiceState::Listening => {
+            // 专注十字眼 + 两侧实时声波律动条
+            dot(9, 6, 1, 3, WHITE);
+            dot(8, 7, 3, 1, WHITE);
+            dot(14, 6, 1, 3, WHITE);
+            dot(13, 7, 3, 1, WHITE);
+            dot(7, 9, 2, 1, BLUSH);
+            dot(15, 9, 2, 1, BLUSH);
+            dot(11, 9, 2, 1, WHITE); // 张嘴说话微亮点
+
+            let bars = anim.listening_bar_heights_with_level(elapsed_secs, audio_level);
+            let h_l = i32::from(bars[1]).clamp(2, 6);
+            let h_r = i32::from(bars[3]).clamp(2, 6);
+            dot(0, 7 - h_l / 2, 1, h_l, BRIGHT_RED);
+            dot(23, 7 - h_r / 2, 1, h_r, BRIGHT_RED);
+        }
+        VoiceState::Processing => {
+            // 思考眼神 + 三点滚动脉冲
+            let step = ((elapsed_secs * 4.0).floor() as usize) % 3;
+            for i in 0..3 {
+                let c = if i == step { WHITE } else { CREAM_SHADE };
+                dot(8 + i as i32 * 3, 7, 2, 2, c);
+            }
+            dot(11, 10, 2, 1, OUTLINE);
+        }
+        VoiceState::Done => {
+            // 开心弯月眼 ^ ^ + 顶部小星星
+            dot(8, 8, 1, 1, WHITE);
+            dot(9, 7, 1, 1, WHITE);
+            dot(10, 8, 1, 1, WHITE);
+            dot(13, 8, 1, 1, WHITE);
+            dot(14, 7, 1, 1, WHITE);
+            dot(15, 8, 1, 1, WHITE);
+            dot(7, 9, 2, 1, BLUSH);
+            dot(15, 9, 2, 1, BLUSH);
+            dot(11, 9, 2, 1, WHITE);
+            dot(11, 0, 2, 2, theme::STATUS_GOOD_FG);
+        }
+        VoiceState::Error => {
+            // 警示 × × 眼 + 顶部红叹号
+            dot(8, 6, 1, 1, WHITE);
+            dot(10, 6, 1, 1, WHITE);
+            dot(9, 7, 1, 1, WHITE);
+            dot(8, 8, 1, 1, WHITE);
+            dot(10, 8, 1, 1, WHITE);
+
+            dot(13, 6, 1, 1, WHITE);
+            dot(15, 6, 1, 1, WHITE);
+            dot(14, 7, 1, 1, WHITE);
+            dot(13, 8, 1, 1, WHITE);
+            dot(15, 8, 1, 1, WHITE);
+
+            dot(11, 0, 2, 2, BRIGHT_RED);
+        }
+    }
+}
+
 /// 悬浮窗聆听态横向声波条动画（支持实时平滑电平调制，静音收为短柱）。
 #[allow(dead_code)]
 pub fn paint_wave_strip_with_level(
