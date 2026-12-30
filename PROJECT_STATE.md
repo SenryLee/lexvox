@@ -3,8 +3,8 @@
 > 跨对话事实源：任何新对话/新会话动手前先读本文件，再读 `docs/spec.md`（定稿 v1.0）。两文件口径一致，如有冲突以 spec 定稿为准并立即修正本文件。
 
 - 最后更新：2026-12-30
-- 应用版本：**`0.1.1`**（workspace 单一来源，见 `Cargo.toml` 与 `CHANGELOG.md`）
-- 当前阶段：**V0–V5 全部开发与本机自动化/隔离环境验收收口完成（macOS arm64 开箱内置中文模型包已产出并验通；真机硬件/授权态与 Windows 真机待补验）**。`LexVox.app` 已按 `docs/spec.md` §4.5 内置已校验 `tinyasr-zh` 全套 4 文件（43.78 MB，复制前后 SHA-256 与 V1 逐字一致，附 `manifest.json`、`SHA256SUMS`、`build-manifest.json` 与 `licenses/`），经 ad-hoc 深度签名校验后生成 `dist/LexVox-0.1.1-macos-arm64.dmg`（49.52 MB）与 `dist/LexVox-0.1.1-macos-arm64.zip`（48.06 MB），旧版 `0.1.0` 产物保留未覆盖。全工作区 **71 项测试全绿**、`clippy -D warnings` 零警告、`x86_64-pc-windows-msvc` 交叉检查零警告、「待推出」检索零命中；已完成两轮隔离 `HOME` 干净环境启动验收（拷贝 `.app` 与从 `0.1.1` `.dmg` 解包启动均零用户模型直接加载内置中文包为活动模型）、单字节篡改内置模型拒绝不崩溃实测及 V2/V3 法律句文件音频端到端冒烟（L1 `658.0 ms`，审计四文本落盘）。详见 [V0 验证报告](docs/v0-verification.md)、[V1 引擎基准报告](docs/v1-benchmark.md)、[V2 管线验证报告](docs/v2-pipeline-report.md)、[V3 上屏与法律纠错报告](docs/v3-inject-lexicon-report.md)、[V4 设置全页接真报告](docs/v4-settings-report.md) 与 [V5 打包与验收报告](docs/v5-release-report.md)。
+- 应用版本：**`0.1.2`**（workspace 单一来源，见 `Cargo.toml` 与 `CHANGELOG.md`）
+- 当前阶段：**v0.1.2 热键与权限缺陷修复版已完成打包与打包应用边界实测（等待负责人按 1 分钟脚本完成物理 Fn 与真人语音最后一跳复验）**。针对负责人真机反馈「按 Fn 无反应、麦克风权限未打开」，已查清全部根因（A 麦克风从未主动 `requestAccessForMediaType:`、B 输入监控与辅助功能双缺且无官方提示/静默失败、C `CFRunLoopRunInMode(kCFRunLoopCommonModes)` 伪模式致命 Bug 致零事件分发 + FnLock 反转不兼容、D 终端继承父进程 TCC 归属与 ad-hoc 重打包 CDHash 漂移；排除 E 关窗即退）。全部修复后全工作区 **80 项测试全绿（+9）**、`clippy -D warnings` 零警告、`x86_64-pc-windows-msvc` 交叉检查零警告、「待推出」检索零命中；已产出 `dist/LexVox-0.1.2-macos-arm64.dmg`（49.59 MB）与 `.zip`（48.12 MB，ad-hoc 签名，完整保留 `0.1.1` 与 `0.1.0` 产物作对照），并在打包 `dist/LexVox.app` 上实测 `open -n` Finder 启动、`tccutil reset Microphone com.lexvox.app` 触发真实授权回调、关设置窗存活、真实 CoreAudio 非零电平采集与合成 Fn 驱动进入 `Listening`。详见 [v0.1.2 缺陷排查与修复报告](docs/v5-hotfix-0.1.2-report.md) 及 [V0–V5 报告](docs/v5-release-report.md)。
 - 仓库：远程 `lexvox`（GitHub 公开仓），当前分支 `feat/v0-scaffold`（仅本地提交，未 push），基于 `main` 的 `a0a5632`。
 
 ## 1. 项目概览
@@ -25,7 +25,7 @@
 
 | 模块 / 功能 | 状态 | 依据与说明 |
 |---|---|---|
-| 9-crate Rust workspace 与平台抽象（`v0.1.1`） | **已实现并实测** | 71 项测试全绿、`clippy -D warnings` 零警告、`x86_64-pc-windows-msvc` 交叉检查零警告 |
+| 9-crate Rust workspace 与平台抽象（`v0.1.2`） | **已实现并实测** | 80 项测试全绿、`clippy -D warnings` 零警告、`x86_64-pc-windows-msvc` 交叉检查零警告 |
 | 模型加载器、清单校验、9 原因码、慢拷贝稳定等待与回滚（`lexvox-models`） | **已实现并实测** | 14 项夹具与内置测试通过 + 隔离 HOME 单字节篡改实机拒绝不崩溃（`docs/v5-tampered-builtin-models.png`） |
 | TinyASR API v10 直连与中文流式识别（`lexvox-asr`） | **已实现并实测** | Apple M1 Pro `low_cpu=true` 流式 RTF `0.1189–0.2040`，L1 `656–659 ms`（TTS 法律句基准与冒烟） |
 | 内置中文模型打包进 `LexVox.app` + 干净环境开箱加载（V5） | **已实现并实测** | `scripts/package-macos.sh` 前后 SHA-256 核验、缺模型 fail-fast；拷贝 `.app` 与 `.dmg` 解包双场景隔离 HOME 加载 `builtin=true`（`docs/v5-clean-home-models.png`） |
@@ -52,11 +52,11 @@
 | `.gitignore` | 已排除 Cargo `/target/`、`dist/` 打包目录及四类压缩模型权重（`*.tzf.gz`/`*.onnx.gz`/`*.bin.gz`/`*.tpar.gz`） |
 | `assets/design/` | 美术资产与图标（V5 未修改） |
 | `assets/lexicon/` | `chinese-legal-terms@37352d17` 编译产物（23,762 词 / 17 板块 / CC BY 4.0 `LICENSE` & `NOTICE`） |
-| 代码 / Cargo 工程 | 9 个 crate 统一升至 `v0.1.1`，71 项测试全绿，零 clippy/交叉编译警告 |
+| 代码 / Cargo 工程 | 9 个 crate 统一升至 `v0.1.2`，80 项测试全绿，零 clippy/交叉编译警告 |
 | 本机开发模型缓存（未进 git） | `~/Library/Application Support/LexVox/models/tinyasr-zh/`（HF `TelegramMessenger/TinyASR@0b8ad96c`，4 文件 43.78 MB），作为 `scripts/package-macos.sh` 默认输入源 |
-| `docs/v0–v5` 验证报告与截图 | `v0-verification.md`、`v1-benchmark.md`、`v2-pipeline-report.md`、`v3-inject-lexicon-report.md`、`v4-settings-report.md`、`v5-release-report.md`（含 `v5-clean-home-models.png`、`v5-clean-home-floating.png`、`v5-tampered-builtin-models.png`） |
-| macOS `v0.1.1` 新产物（`dist/`，未进 git） | `dist/LexVox.app`（52 MB）、`dist/LexVox-0.1.1-macos-arm64.dmg`（49.52 MB）、`dist/LexVox-0.1.1-macos-arm64.zip`（48.06 MB）——**含内置中文模型全套，仅 ad-hoc 本地签名、未 Developer ID 公证** |
-| macOS `v0.1.0` 旧产物（`dist/`，保留未覆盖） | `dist/LexVox-0.1.0-macos-arm64.dmg`（3.49 MB）、`dist/LexVox-0.1.0-macos-arm64.zip`（2.91 MB）——无内置模型旧版 |
+| `docs/v0–v5` 与 `v0.1.2` 验证报告 | `v0-verification.md`、`v1-benchmark.md`、`v2-pipeline-report.md`、`v3-inject-lexicon-report.md`、`v4-settings-report.md`、`v5-release-report.md`、`v5-hotfix-0.1.2-report.md` |
+| macOS `v0.1.2` 新产物（`dist/`，未进 git） | `dist/LexVox.app`（52 MB，`CDHash=74453ed4...`）、`dist/LexVox-0.1.2-macos-arm64.dmg`（49.59 MB）、`dist/LexVox-0.1.2-macos-arm64.zip`（48.12 MB）——**含内置中文模型全套，已修热键 RunLoop 与三项权限请求，仅 ad-hoc 本地签名** |
+| macOS `v0.1.1` / `v0.1.0` 旧产物（`dist/`，保留未覆盖） | `LexVox-0.1.1-macos-arm64.{dmg,zip}`（49.52 / 48.06 MB）与 `LexVox-0.1.0-macos-arm64.{dmg,zip}`（3.49 / 2.91 MB）完整保留作对照 |
 
 ## 4. 决策记录摘要（全文见 spec §16）
 
@@ -76,7 +76,7 @@
 
 在工作区根目录执行：
 
-- 全量测试：`cargo test --workspace`（71 项全绿）
+- 全量测试：`cargo test --workspace`（80 项全绿）
 - 静态与 Windows 交叉检查：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
 - macOS 打包（自动读 `Cargo.toml` 版本并嵌入校验 `tinyasr-zh`）：`./scripts/package-macos.sh`（支持 `LEXVOX_BUILTIN_MODEL_DIR=/path/to/tinyasr-zh` 或 `--model-dir` 覆盖；缺模型或校验和不符即失败退出）
 - 同步法律词库：`python3 scripts/sync-legal-terms.py --commit 37352d1779674a19acf97bac227286ad1d35d42f`
@@ -93,4 +93,17 @@
 5. 登录重启触发 LaunchAgent 开机启动；
 6. Windows 真机运行、安装与 Tier 2 性能采样（当前仅交叉编译检查通过，不声称 Windows 可用）。
 
-下一步：负责人按 `docs/v5-release-report.md` §7 执行「醒后 5 分钟验收清单」补齐 macOS 真机硬件与权限闭环；后续对外分发前补齐 Apple Developer ID 签名公证、Windows 真机打包验收及 `tinyasr` 仓库 vendor 化。
+## 7. 负责人 1 分钟真机复验脚本（v0.1.2）
+
+1. **安装替换**：先从菜单栏托盘退出旧 LexVox；双击 `/Users/senrylee/Coding/projects/法锤语音输入法/dist/LexVox-0.1.2-macos-arm64.dmg`，将 `LexVox.app` 拖入「应用程序」并**替换**（勿留旧副本）；在「应用程序」右键 →「打开」启动。
+2. **开启 3 项权限**：启动若弹「麦克风」系统框点允许；在设置窗「通用」页（或托盘点「权限与诊断…」）依次点开 3 个系统设置：
+   - **麦克风**（`隐私与安全性 → 麦克风`）：开启 `LexVox`；
+   - **输入监控**（`隐私与安全性 → 输入监控`）：若已有旧 `LexVox` 先点 **`−`** 移除，再点 **`+`** 选 `/Applications/LexVox.app` 开启；
+   - **辅助功能**（`隐私与安全性 → 辅助功能`）：同样先 **`−`** 移除旧条目再 **`+`** 选 `/Applications/LexVox.app` 开启；
+   - 从托盘退出并重开 LexVox，确认「通用」页三项全绿、热键显示「已建立且运行中」、悬浮窗显示「`LexVox | 待机`」。
+3. **1 分钟实测**：
+   - 「聆听」页点「开始测音」说一句，确认电平条跳动后点「停止测音」；
+   - 打开 **TextEdit** 新建纯文本，按住（或短按）**Fn / Globe** 说「根据民法典第三百五十六条的规定」，再按 **Option + Space** 说一句测试，预期悬浮窗流式预览并逐句键入 TextEdit。
+4. **若仍无反应**：托盘点「**权限与诊断…**」（设置窗「高级」页顶部），点「合成 Fn 自测」后截图该诊断框（或点「复制诊断摘要」发回，不含录音与转写内容）。
+
+下一步：负责人按上述 1 分钟脚本完成 `v0.1.2` 真机物理 Fn 与真人语音复验；对外分发前补齐 Apple Developer ID 签名公证、Windows 真机打包验收及 `tinyasr` 仓库 vendor 化。

@@ -1,6 +1,24 @@
 # Changelog
 
-本文件按 SemVer 记录法锤语音输入法（LexVox）各阶段已完成交付与已知限制，口径与 `docs/spec.md` 及各验证报告（`docs/v0-verification.md`–`docs/v5-release-report.md`）一致，不夸大未真机验证项。
+本文件按 SemVer 记录法锤语音输入法（LexVox）各阶段已完成交付与已知限制，口径与 `docs/spec.md` 及各验证报告（`docs/v0-verification.md`–`docs/v5-hotfix-0.1.2-report.md`）一致，不夸大未真机验证项。
+
+## [0.1.2] - 2026-12-30
+
+### 缺陷根因与修复（macOS 热键无反应与权限请求闭环）
+- **修复致命 `CGEventTap` RunLoop 伪模式 Bug（根因 C）**：`crates/lexvox-hotkey/src/macos.rs` 原调用 `CFRunLoopRunInMode(kCFRunLoopCommonModes, ...)` 导致 CoreFoundation 立即返回 `kCFRunLoopRunFinished(1)` 且永不分发键盘事件；改为具体模式 `kCFRunLoopDefaultMode`，并新增跨平台可单测的 `MacKeyDecoder` 兼容 `keycode 63 (Fn)` / `179 (Globe)` 与 FnLock 反转态，同时统一 `PipelineRuntime` 与 `HotkeyController` 单调时钟源。
+- **接通三项系统权限官方请求与自动复检（根因 A & B）**：
+  - `lexvox-audio` 新增 `AVCaptureDevice.requestAccessForMediaType:completionHandler:` 主动请求麦克风权限，`CpalMicSource::start()` 对 `NotDetermined` 显式报错不静默吞错；
+  - `lexvox-hotkey` / `lexvox-inject` 新增 `CGPreflightListenEventAccess` / `CGRequestListenEventAccess`（输入监控）与 `AXIsProcessTrustedWithOptions(Prompt=true)`（辅助功能）；
+  - 应用启动自动检测并按需调用三项官方授权路径，窗口切回或权限缺失态每 2 秒自动复检并自动重连热键 `CGEventTap`；核对并接入三条 macOS 27.3 系统设置深链接（`Privacy_Microphone`、`Privacy_ListenEvent`、`Privacy_Accessibility`）。
+- **杜绝热键与权限静默失效**：识别 macOS 27.3 无输入监控权限时 `CGEventTapCreate` 返回的受限句柄，绝不误报就绪；`CGEventTap` 被系统超时/用户输入禁用时自动重启用并计数上报；悬浮窗、托盘菜单与设置页通用/聆听/输入页均显式呈现缺权限告警与直达按钮（托盘打开设置自动前置激活窗口）。
+- **麦克风链路分类与实时电平表**：设置页「聆听」显式区分无权限 / 无可用设备 / 设备启动失败 / 就绪四态，并新增真实 `CpalMicSource` 实时输入电平表（dBFS / RMS / Peak / 帧数 / 全零告警）。
+- **1 分钟诊断面板与合成 Fn 自测**：设置页「高级」顶部（托盘「权限与诊断…」直达）集中展示权限三态、Tap 与 RunLoop 状态、触发键/模式/FnLock、最近触发键事件解码摘要、麦克风电平、Bundle ID 与 ad-hoc 签名重授权提示（不含录音与转写内容），并内置合成 Fn `FlagsChanged` 链路自测。
+- **测试、打包与实机边界**：
+  - 全工作区测试由 71 项增至 **80 项全绿**（+9 项覆盖 FnLock 解码、受限 Tap 判定、麦克风健康分类、dBFS、深链接、悬浮窗告警优先级与合成 Fn 驱动管线），`clippy -D warnings` 与 Windows 交叉检查零警告，「待推出」检索零命中；
+  - 产出 `dist/LexVox-0.1.2-macos-arm64.dmg`（49.59 MB）与 `.zip`（48.12 MB，ad-hoc 签名，保留 `0.1.1` / `0.1.0` 产物作对照）；已在打包 `.app` 上实测 `open -n` Finder 启动、`tccutil reset Microphone com.lexvox.app` 触发真实授权回调、关设置窗后进程/热键线程存活、合成 Fn 驱动进入 `Listening` 及真实 CoreAudio 非零电平帧采集。
+  - **仍待负责人真机验证**：授权三项权限后的物理 Fn / Globe 键、备用键 `Option + Space`、真人说话直键入 TextEdit、密码框拦截及 Windows 真机。
+
+---
 
 ## [0.1.1] - 2026-12-30
 
