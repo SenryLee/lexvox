@@ -23,7 +23,7 @@ pub use config::{
     ActivationModeSetting, AdvancedConfig, AppConfig, BiasStrength, CURRENT_CONFIG_SCHEMA_VERSION,
     CacheConfig, ConfigStore, DurationConfig, EngineConfig, FloatingDisplayMode, GeneralConfig,
     HistoryConfig, InjectionConfig, InjectionMode, LexiconConfig, ListenConfig, LogLevel,
-    ModelConfig, NumberNormMode, TriggerKeySetting,
+    ModelConfig, NumberNormMode, SpokenPolishStrength, TriggerKeySetting, WindowGeometry,
 };
 pub use diag::{DiagnosticLogger, redact_user_paths};
 pub use lexicon::{

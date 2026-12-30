@@ -281,3 +281,42 @@ fn v014_statutory_norms_and_false_edit_guards() {
         "法律语境下「法律效应/申请在审」应纠正为「法律效力/申请再审」，实际输出：{retrial_out}"
     );
 }
+
+#[test]
+fn p6_spoken_polish_cleans_fillers_and_stutters_without_harming_legal_terms() {
+    let light = PostProcessor::with_builtin(
+        vec![],
+        vec![],
+        LexiconConfig {
+            spoken_polish_strength: lexvox_store::SpokenPolishStrength::Light,
+            ..LexiconConfig::default()
+        },
+    );
+    let standard = PostProcessor::with_builtin(
+        vec![],
+        vec![],
+        LexiconConfig {
+            spoken_polish_strength: lexvox_store::SpokenPolishStrength::Standard,
+            ..LexiconConfig::default()
+        },
+    );
+
+    // 1. 轻度档：句首填充、单字口吃、重复短语均被清理，条号还原同步生效
+    assert_eq!(
+        light
+            .process("嗯，我我觉得这个这个应当按民法典第356条处理。")
+            .after_polish,
+        "我觉得这个应当按民法典第三百五十六条处理。"
+    );
+
+    // 2. 标准档：进一步清理无标点口语拐杖，同时严保「标的额」「金额」「数额」与「那个合同」
+    assert_eq!(
+        standard
+            .process("那个我觉得就是说本案的标的额较大，应该核对金额和份额。")
+            .after_polish,
+        "我觉得本案的标的额较大，应该核对金额和份额。"
+    );
+    let keep_legal = "那个合同的定金数额不得超过标的额的百分之二十，这仅仅是初步审查等等。";
+    assert_eq!(light.process(keep_legal).after_polish, keep_legal);
+    assert_eq!(standard.process(keep_legal).after_polish, keep_legal);
+}

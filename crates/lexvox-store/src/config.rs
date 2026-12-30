@@ -98,12 +98,24 @@ impl LogLevel {
     }
 }
 
+/// 设置窗口持久化的屏幕几何位置与尺寸（逻辑像素，启动时夹取至当前屏幕可见区，P2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// 通用页配置（spec §10.2「通用」）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     /// 开机启动（默认关，macOS 对应 LaunchAgent，Windows 对应 HKCU Run 注册表项）。
     pub launch_at_login: bool,
+    /// 设置窗口上次位置与尺寸记忆（P2）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_window_geometry: Option<WindowGeometry>,
 }
 
 /// 聆听与触发键配置（spec §2.3 / §10.2「聆听」）。
@@ -355,6 +367,31 @@ pub enum NumberNormMode {
     ArabicDigits,
 }
 
+/// 口语整理强度（P6 增强：保守型填充词清理、口吃叠字轻度去重与重复短语合并）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpokenPolishStrength {
+    /// 关闭：完全保留原始口语词。
+    Off,
+    /// 轻度（默认推荐）：清理句首/句中带停顿填充词、明显单字口吃与相邻重复短语，法律句误改率接近 0%。
+    #[default]
+    Light,
+    /// 标准：在轻度基础上进一步清理句中无标点口语拐杖词（如「就是说」「然后呢」「怎么说呢」「那个+代词」）。
+    Standard,
+}
+
+impl SpokenPolishStrength {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Light, Self::Standard];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Light => "轻度（推荐）",
+            Self::Standard => "标准",
+        }
+    }
+}
+
 /// 法律词表、偏置与纠错润色配置（spec §6 / §7）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -369,8 +406,10 @@ pub struct LexiconConfig {
     /// 短词保护（spec §6.5：≤2 字且为常见日常词默认不纠）。
     pub short_word_protection: bool,
     pub number_mode: NumberNormMode,
-    /// 口头语删除（spec §7.3，默认关）。
+    /// 兼容旧版口头语删除布尔开关（与 `spoken_polish_strength` 保持向后兼容）。
     pub filler_removal_enabled: bool,
+    /// 保守型口语整理强度（关 / 轻度推荐 / 标准，P6）。
+    pub spoken_polish_strength: SpokenPolishStrength,
 }
 
 impl Default for LexiconConfig {
@@ -388,11 +427,22 @@ impl Default for LexiconConfig {
             short_word_protection: true,
             number_mode: NumberNormMode::PreserveLegal,
             filler_removal_enabled: false,
+            spoken_polish_strength: SpokenPolishStrength::Light,
         }
     }
 }
 
 impl LexiconConfig {
+    pub fn effective_spoken_polish(&self) -> SpokenPolishStrength {
+        if self.spoken_polish_strength != SpokenPolishStrength::Off {
+            self.spoken_polish_strength
+        } else if self.filler_removal_enabled {
+            SpokenPolishStrength::Standard
+        } else {
+            SpokenPolishStrength::Off
+        }
+    }
+
     pub fn effective_bias_score(&self) -> f32 {
         if self.bias_strength == BiasStrength::Off {
             return 0.0;

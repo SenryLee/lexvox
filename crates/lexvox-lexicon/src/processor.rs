@@ -5,7 +5,8 @@ use crate::{
     phonetic::{PhoneticMatch, compare_hanzi_phonetics, fuzzy_pinyin_key, is_all_cjk, is_cjk, plain_pinyin_keys},
 };
 use lexvox_store::{
-    AuditEdit, BlacklistEntry, EditKind, LexiconConfig, LexiconScope, UserLexiconEntry,
+    AuditEdit, BlacklistEntry, EditKind, LexiconConfig, LexiconScope, SpokenPolishStrength,
+    UserLexiconEntry,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,7 @@ const COMMON_DAILY_TWO_CHAR_WORDS: &[&str] = &[
     "处理", "决定", "选择", "准备", "完成", "增加", "减少", "改变", "保持", "存在", "发生",
     "出现", "属于", "包含", "作为", "称为", "个人", "单位", "部门", "组织", "机构", "人员",
     "发展", "建设", "基础", "设施", "十日", "五日", "三日", "七日", "十五", "三十",
+    "补偿", "赔偿", "支付", "履行", "约定", "合同", "规定", "计算", "期限", "年限",
 ];
 
 /// 中文功能词/边界助词，用于判定 2 字词与英文别名串是否处于合法整词边界。
@@ -60,8 +62,34 @@ const ALIAS_RIGHT_CONTEXT_CUES: &[&str] = &[
     "上", "吗", "吧",
 ];
 
-/// 可选口头语删除列表（spec §7.3，默认关）。
-const FILLER_TOKENS: &[&str] = &["嗯，", "嗯、", "啊，", "啊、", "那个，", "那个、", "就是说，"];
+/// 带停顿标点的明确口语填充词（仅位于句首或标点边界后清理，不伤正常词义）。
+const BOUNDARY_FILLER_TOKENS: &[&str] = &[
+    "嗯，", "嗯、", "嗯。", "呃，", "呃、", "呃。", "额，", "额、", "额。", "啊，", "啊、",
+    "那个，", "那个、", "这个，", "这个、", "就是说，", "就是说、", "就是，", "就是、",
+    "然后呢，", "然后呢、", "怎么说呢，", "怎么说呢、", "其实呢，", "其实呢、", "对吧，",
+    "对吧、", "你知道吧，", "反正就是，",
+];
+
+/// 标准档额外清理的句中无标点口语拐杖短语（仅在明确非实义位置触发）。
+const INLINE_FILLER_PHRASES: &[&str] = &[
+    "怎么说呢", "你知道吧", "就是说", "然后呢", "其实呢", "对吧",
+];
+
+/// 仅对高度明确的代词/连词/虚词执行单字口吃去重（严禁碰合法叠词如「仅仅」「人人」「等等」「种种」「看看」「想想」「刚刚」）。
+const STUTTER_SINGLE_CHARS: &[char] = &[
+    '我', '你', '他', '她', '它', '这', '那', '就', '但', '因', '所', '如', '把', '被', '向',
+    '按', '呃', '嗯', '啊',
+];
+
+/// 合法短语重复白名单防护（绝不可被短语去重规则误删的正常中文词组）。
+const PROTECTED_REPEATED_PHRASES: &[&str] = &["人人", "年年", "天天", "条条", "款款", "仅仅"];
+
+/// 句首或标点后紧跟实义句子的裸填充字（如「嗯我觉得」「呃根据民法典」「额本案」）。
+const CLAUSE_STARTERS_AFTER_BARE_HESITATION: &[char] = &[
+    '我', '你', '他', '她', '这', '那', '其', '因', '所', '如', '但', '按', '根', '依', '本',
+    '原', '被', '双', '甲', '乙', '法', '合', '判', '裁', '仲', '申', '请', '关', '对', '在',
+    '从', '经', '由', '应', '须', '可', '需', '要', '已', '未', '不', '没',
+];
 
 /// 单次定稿文本的后处理完整输出（支撑 spec §7.5 审计四文本的前三份）。
 #[derive(Clone, Debug, PartialEq)]
@@ -172,9 +200,10 @@ impl PostProcessor {
             &mut edits,
         );
 
-        // 第 4 步（spec §7.3）：可选口头语删除（默认关）
-        if self.config.filler_removal_enabled {
-            polished = remove_fillers(&polished, &mut edits);
+        // 第 4 步（spec §7.3 + P6 增强）：保守型口语整理（关 / 轻度推荐 / 标准）
+        let spoken_strength = self.config.effective_spoken_polish();
+        if spoken_strength != SpokenPolishStrength::Off {
+            polished = polish_spoken_chinese(&polished, spoken_strength, &mut edits);
         }
 
         PostProcessResult {
@@ -854,19 +883,274 @@ fn has_valid_alias_boundary(before: &str, after: &str) -> bool {
     left_ok && right_ok
 }
 
-fn remove_fillers(text: &str, edits: &mut Vec<AuditEdit>) -> String {
-    let mut out = text.to_owned();
-    for &filler in FILLER_TOKENS {
-        if out.contains(filler) {
-            out = out.replace(filler, "");
+fn is_clause_boundary_char(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '；' | '！' | '？' | '：' | '、' | ',' | '.' | ';' | '!' | '?' | ':' | '\n' | ' '
+    )
+}
+
+/// 保守型中文口语整理（P6）：
+/// - `Light`（默认推荐）：清理句首/标点边界后的填充词、句首裸犹豫词（「嗯/呃/额」）、明确单字口吃与相邻 2–4 字重复短语；
+///   严格保护「金额/数额/标的额」中的「额」、合法叠词（「仅仅/等等/种种/看看/刚刚」）以及全部法律术语和条号。
+/// - `Standard`：在轻度基础上进一步清理句中无标点口语拐杖短语（如「就是说」「然后呢」「怎么说呢」「那个+代词/连词」）。
+fn polish_spoken_chinese(
+    text: &str,
+    strength: SpokenPolishStrength,
+    edits: &mut Vec<AuditEdit>,
+) -> String {
+    if text.is_empty() || strength == SpokenPolishStrength::Off {
+        return text.to_owned();
+    }
+
+    let mut cur = text.to_owned();
+
+    // 1. 清理句首或标点边界后的带停顿填充词（如「嗯，」「呃，」「那个，」「就是说，」「然后呢，」）
+    cur = strip_boundary_fillers(&cur, edits);
+
+    // 2. 清理句首或标点后紧接实义开头的裸犹豫字（如「嗯根据民法典」「呃我觉得」「额本案」）
+    //    严守边界，绝不碰「金额」「数额」「标的额」「限额」等词内的「额」！
+    cur = strip_boundary_bare_hesitation(&cur, edits);
+
+    // 3. 标准档：清理句中无标点口语拐杖短语（「就是说」「然后呢」「怎么说呢」「对吧」及「那个+代词/连词」）
+    if strength == SpokenPolishStrength::Standard {
+        cur = strip_inline_standard_fillers(&cur, edits);
+    }
+
+    // 4. 轻度相邻重复短语合并（2..=4 字口语重复，如「这个这个」→「这个」「我觉得我觉得」→「我觉得」「根据根据」→「根据」）
+    cur = dedup_adjacent_phrases(&cur, edits);
+
+    // 5. 轻度单字口吃去重（仅限明确代词/连词/犹豫字，如「我我觉得」→「我觉得」「就就是」→「就是」「但但是」→「但是」）
+    cur = dedup_stutter_single_chars(&cur, edits);
+
+    // 6. 复跑一次边界填充清理（防止口吃合并后暴露出新边界填充如「嗯，嗯，」->「嗯，」残留）
+    cur = strip_boundary_fillers(&cur, edits);
+
+    // 7. 收口冗余标点（如删除句首填充后残留的孤立逗号/顿号，或双逗号「，，」）
+    cleanup_orphan_punctuation(&cur)
+}
+
+fn strip_boundary_fillers(text: &str, edits: &mut Vec<AuditEdit>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut at_boundary = true;
+
+    while pos < text.len() {
+        if at_boundary {
+            let mut matched = None;
+            for &tok in BOUNDARY_FILLER_TOKENS {
+                if text[pos..].starts_with(tok) {
+                    matched = Some(tok);
+                    break;
+                }
+            }
+            if let Some(tok) = matched {
+                // 避免把整句删空（例如用户真的只说了一个「嗯。」）
+                let rest = &text[pos + tok.len()..];
+                if !rest.trim().is_empty() || !out.trim().is_empty() {
+                    edits.push(AuditEdit {
+                        kind: EditKind::FillerRemoval,
+                        source: tok.to_owned(),
+                        target: String::new(),
+                        confidence: 0.94,
+                        reason: "口语整理：清理句首/停顿边界填充词（P6）".to_owned(),
+                    });
+                    pos += tok.len();
+                    // 连续两个填充词（如「嗯，那个，」）继续保持边界态一起清理
+                    continue;
+                }
+            }
+        }
+        let ch = text[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+        at_boundary = is_clause_boundary_char(ch);
+    }
+    out
+}
+
+fn strip_boundary_bare_hesitation(text: &str, edits: &mut Vec<AuditEdit>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut at_boundary = true;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if at_boundary
+            && matches!(ch, '嗯' | '呃' | '额')
+            && i + 1 < chars.len()
+            && CLAUSE_STARTERS_AFTER_BARE_HESITATION.contains(&chars[i + 1])
+        {
             edits.push(AuditEdit {
                 kind: EditKind::FillerRemoval,
-                source: filler.to_owned(),
+                source: ch.to_string(),
                 target: String::new(),
-                confidence: 0.90,
-                reason: "用户开启口头语删除（spec §7.3）".to_owned(),
+                confidence: 0.91,
+                reason: "口语整理：清理句首/分句起点裸犹豫音节（P6）".to_owned(),
+            });
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        at_boundary = is_clause_boundary_char(ch);
+        i += 1;
+    }
+    out
+}
+
+fn strip_inline_standard_fillers(text: &str, edits: &mut Vec<AuditEdit>) -> String {
+    let mut cur = text.to_owned();
+    for &phrase in INLINE_FILLER_PHRASES {
+        if cur.contains(phrase) && cur.trim() != phrase {
+            cur = cur.replace(phrase, "");
+            edits.push(AuditEdit {
+                kind: EditKind::FillerRemoval,
+                source: phrase.to_owned(),
+                target: String::new(),
+                confidence: 0.88,
+                reason: "口语整理（标准档）：清理句中口语拐杖短语（P6）".to_owned(),
             });
         }
+    }
+
+    // 清理句中无标点「呃/嗯」（严格不碰「额」以免误伤「数额/金额/标的额」）
+    let chars: Vec<char> = cur.chars().collect();
+    let mut out = String::with_capacity(cur.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '呃' | '嗯') && chars.len() > 2 {
+            edits.push(AuditEdit {
+                kind: EditKind::FillerRemoval,
+                source: ch.to_string(),
+                target: String::new(),
+                confidence: 0.89,
+                reason: "口语整理（标准档）：清理句中犹豫语气词（P6）".to_owned(),
+            });
+            i += 1;
+            continue;
+        }
+        // 标准档：「那个」直接紧跟代词/指示词/连词（「那个我」「那个这」「那个就是」「那个按照」「那个根据」），
+        // 绝不误删指向具体名词的「那个合同」「那个被告」「那个法院」！
+        if ch == '那'
+            && i + 2 < chars.len()
+            && chars[i + 1] == '个'
+            && matches!(
+                chars[i + 2],
+                '我' | '你' | '他' | '她' | '这' | '那' | '就' | '其' | '按' | '根' | '依' | '如' | '因' | '但'
+            )
+        {
+            edits.push(AuditEdit {
+                kind: EditKind::FillerRemoval,
+                source: "那个".to_owned(),
+                target: String::new(),
+                confidence: 0.86,
+                reason: "口语整理（标准档）：清理紧邻代词/连词前的口语填充「那个」（P6）".to_owned(),
+            });
+            i += 2;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn dedup_adjacent_phrases(text: &str, edits: &mut Vec<AuditEdit>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let mut collapsed = false;
+        for len in (2..=4).rev() {
+            if i + len * 2 <= chars.len()
+                && chars[i..i + len].iter().all(|&c| is_cjk(c))
+                && chars[i..i + len] == chars[i + len..i + len * 2]
+            {
+                let phrase: String = chars[i..i + len].iter().collect();
+                if PROTECTED_REPEATED_PHRASES.contains(&phrase.as_str()) {
+                    continue;
+                }
+                // 若 2 字短语两个字本身相同（如「常常常常」），跳过交给单字逻辑保守处理
+                if len == 2 && chars[i] == chars[i + 1] {
+                    continue;
+                }
+                let doubled = format!("{phrase}{phrase}");
+                edits.push(AuditEdit {
+                    kind: EditKind::FillerRemoval,
+                    source: doubled,
+                    target: phrase.clone(),
+                    confidence: 0.93,
+                    reason: "口语整理：合并相邻重复短语（P6）".to_owned(),
+                });
+                out.push_str(&phrase);
+                i += len * 2;
+                collapsed = true;
+                break;
+            }
+        }
+        if !collapsed {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn dedup_stutter_single_chars(text: &str, edits: &mut Vec<AuditEdit>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if STUTTER_SINGLE_CHARS.contains(&ch) {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] == ch {
+                end += 1;
+            }
+            let run = end - i;
+            if run >= 2 {
+                // 仅在后续紧跟有效中文内容时归并口吃（如「我我觉得」「就就是」「但但是」），
+                // 防止误改句尾语气或独立重复字
+                let has_next_cjk = end < chars.len() && is_cjk(chars[end]);
+                if has_next_cjk || matches!(ch, '呃' | '嗯' | '啊') {
+                    let src: String = chars[i..end].iter().collect();
+                    edits.push(AuditEdit {
+                        kind: EditKind::FillerRemoval,
+                        source: src,
+                        target: ch.to_string(),
+                        confidence: 0.90,
+                        reason: "口语整理：合并单字口吃叠字（P6）".to_owned(),
+                    });
+                    out.push(ch);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn cleanup_orphan_punctuation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if out.is_empty() && matches!(ch, '，' | '、' | '；' | ',' | ';') {
+            continue;
+        }
+        if matches!(ch, '，' | '、' | ',')
+            && prev.is_some_and(|p| matches!(p, '，' | '。' | '；' | '！' | '？' | '：' | '、' | ','))
+        {
+            continue;
+        }
+        out.push(ch);
+        prev = Some(ch);
     }
     out
 }
