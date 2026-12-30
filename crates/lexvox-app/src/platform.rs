@@ -22,6 +22,70 @@ pub const LAUNCH_AGENT_LABEL: &str = "com.lexvox.app";
 pub enum SystemSettingsPane {
     Microphone,
     Accessibility,
+    InputMonitoring,
+}
+
+/// 返回对应系统隐私设置页的深链接 URL（macOS 锚点已在 27.3 SecurityPrivacyExtension 核对）。
+pub fn system_settings_url(pane: SystemSettingsPane) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        match pane {
+            SystemSettingsPane::Microphone => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            SystemSettingsPane::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            SystemSettingsPane::InputMonitoring => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        match pane {
+            SystemSettingsPane::Microphone => "ms-settings:privacy-microphone",
+            SystemSettingsPane::Accessibility => "ms-settings:easeofaccess",
+            SystemSettingsPane::InputMonitoring => "ms-settings:privacy",
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = pane;
+        ""
+    }
+}
+
+/// 激活当前应用到前台（macOS 从菜单栏托盘打开设置/诊断窗口时确保前置可见）。
+pub fn activate_app() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *const c_void;
+            fn sel_registerName(name: *const c_char) -> *const c_void;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let sel_activate = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+            let msg_shared: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_activate: unsafe extern "C" fn(*const c_void, *const c_void, bool) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = msg_shared(cls, sel_shared);
+            if !app.is_null() {
+                msg_activate(app, sel_activate, true);
+            }
+        }
+    }
 }
 
 /// 原生文件/目录选择器类型。
@@ -59,18 +123,11 @@ pub fn open_folder(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 打开系统权限设置页（麦克风 / 辅助功能）。
+/// 打开系统权限设置页（麦克风 / 辅助功能 / 输入监控）。
 pub fn open_system_settings(pane: SystemSettingsPane) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let url = match pane {
-            SystemSettingsPane::Microphone => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-            }
-            SystemSettingsPane::Accessibility => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-            }
-        };
+        let url = system_settings_url(pane);
         let status = Command::new("open")
             .arg(url)
             .status()
@@ -82,10 +139,7 @@ pub fn open_system_settings(pane: SystemSettingsPane) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let uri = match pane {
-            SystemSettingsPane::Microphone => "ms-settings:privacy-microphone",
-            SystemSettingsPane::Accessibility => "ms-settings:easeofaccess",
-        };
+        let uri = system_settings_url(pane);
         Command::new("cmd")
             .args(["/C", "start", "", uri])
             .spawn()

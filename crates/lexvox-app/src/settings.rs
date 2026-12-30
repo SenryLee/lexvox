@@ -11,8 +11,10 @@ use eframe::egui::{
     self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use lexvox_asr::{TINYASR_LOCKED_REV, tinyasr_api_version};
-use lexvox_audio::{InputDeviceInfo, MicPermissionStatus};
-use lexvox_hotkey::{ProbeVerdict, TriggerKey};
+use lexvox_audio::{
+    InputDeviceInfo, MicHealthStatus, MicLevelSnapshot, MicPermissionStatus, rms_to_dbfs,
+};
+use lexvox_hotkey::{HotkeyDiagnostics, ProbeVerdict, SyntheticFnTestReport, TriggerKey};
 use lexvox_inject::PermissionStatus;
 use lexvox_lexicon::{LEXICON_LICENSE, LEXICON_SOURCE_COMMIT, LEXICON_SOURCE_URL, LexiconStats};
 use lexvox_models::{ModelDirs, Package, Reason, Row, Status};
@@ -97,9 +99,12 @@ const NAV_GROUPS: [(&str, &[Tab]); 3] = [
 /// 设置页向 `Shell` 发出的真实后端执行动作。
 #[derive(Clone, Debug)]
 pub enum SettingAction {
-    // 通用
+    // 通用与权限
     SetLaunchAtLogin(bool),
     RefreshPermissions,
+    RequestMicrophonePermission,
+    RequestInputMonitoringPermission,
+    RequestAccessibilityPermission,
     OpenSystemSettings(SystemSettingsPane),
     // 聆听
     StartKeyboardProbe,
@@ -109,6 +114,7 @@ pub enum SettingAction {
     SaveTriggerConfig,
     RefreshInputDevices,
     SaveMicDevice,
+    ToggleMicMonitor,
     SaveChimeAndFloating,
     SimulateTriggerTap,
     ClearPendingQueue,
@@ -153,6 +159,8 @@ pub enum SettingAction {
     SaveLogLevel,
     PickDiagExportPath,
     ExportDiagnosticLog(PathBuf),
+    RunSyntheticFnSelfTest { dispatch_to_pipeline: bool },
+    CopyDiagnosticSummary,
     SaveHookConfig,
     PickHookPath,
 }
@@ -244,9 +252,17 @@ pub struct SettingsModel<'a> {
     pub active_model_label: &'a str,
     pub active_model_builtin: Option<bool>,
     pub hotkey_status_text: &'a str,
+    pub hotkey_diagnostics: &'a HotkeyDiagnostics,
+    pub last_self_test: Option<&'a SyntheticFnTestReport>,
     pub audio_status_text: &'a str,
     pub mic_permission: MicPermissionStatus,
+    pub input_monitoring_trusted: bool,
     pub accessibility_permission: &'a PermissionStatus,
+    pub mic_health: &'a MicHealthStatus,
+    pub mic_monitor_snapshot: &'a MicLevelSnapshot,
+    pub live_audio_level: f32,
+    pub bundle_id: &'a str,
+    pub exe_path: &'a str,
     pub input_devices: &'a [InputDeviceInfo],
     pub pending_queue_len: usize,
     pub live_pipeline_active: bool,
@@ -265,7 +281,11 @@ pub struct SettingsModel<'a> {
 pub fn show(ctx: &egui::Context, model: &mut SettingsModel<'_>) -> Vec<SettingAction> {
     let mut actions = Vec::new();
 
-    if (*model.tab == Tab::Listen && model.voice_state.is_animated()) || model.probe_active {
+    if (*model.tab == Tab::Listen && model.voice_state.is_animated())
+        || model.probe_active
+        || (matches!(*model.tab, Tab::Listen | Tab::Advanced)
+            && (model.mic_monitor_snapshot.running || model.live_pipeline_active))
+    {
         ctx.request_repaint_after(model.anim.frame_interval());
     }
 
@@ -618,7 +638,7 @@ fn page_general(
         );
     }
 
-    section_heading(ui, "系统权限");
+    section_heading(ui, "系统权限（实机语音与全局热键必需）");
     card(ui, |ui| {
         let (mic_fg, mic_bg) = match model.mic_permission {
             MicPermissionStatus::Authorized => (theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG),
@@ -629,17 +649,51 @@ fn page_general(
         };
         setting_row(
             ui,
-            "麦克风权限",
-            Some("用于实时采集语音；无麦克风权限时无法开始录音。"),
+            "1. 麦克风权限（Privacy_Microphone）",
+            Some("用于 CoreAudio / cpal 实时采集语音；未授权时无法录音。首次启动会自动向系统申请。"),
             |ui| {
                 if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
                     actions.push(SettingAction::OpenSystemSettings(
                         SystemSettingsPane::Microphone,
                     ));
                 }
+                if !matches!(
+                    model.mic_permission,
+                    MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
+                ) && theme::compact_button(ui, "请求授权", true, true).clicked()
+                {
+                    actions.push(SettingAction::RequestMicrophonePermission);
+                }
                 theme::tag_pill(ui, model.mic_permission.label(), mic_fg, mic_bg);
             },
         );
+        row_divider(ui);
+
+        let listen_ok = model.input_monitoring_trusted;
+        let (im_label, im_fg, im_bg) = if listen_ok {
+            ("已授权", theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG)
+        } else {
+            ("未授权", theme::STATUS_BAD_FG, theme::STATUS_BAD_BG)
+        };
+        let im_sub = if cfg!(windows) {
+            "Windows 通过低级键盘钩子直接监听，无需单独输入监控授权。"
+        } else {
+            "CGEventTap 监听全局 Fn / Option + Space 触发键必需；缺失时按 Fn 无反应。"
+        };
+        setting_row(ui, "2. 输入监控权限（Privacy_ListenEvent）", Some(im_sub), |ui| {
+            if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
+                actions.push(SettingAction::OpenSystemSettings(
+                    SystemSettingsPane::InputMonitoring,
+                ));
+            }
+            if !cfg!(windows)
+                && !listen_ok
+                && theme::compact_button(ui, "请求授权", true, true).clicked()
+            {
+                actions.push(SettingAction::RequestInputMonitoringPermission);
+            }
+            theme::tag_pill(ui, im_label, im_fg, im_bg);
+        });
         row_divider(ui);
 
         let ax_granted = model.accessibility_permission.is_granted();
@@ -651,28 +705,60 @@ fn page_general(
         let ax_sub = if cfg!(windows) {
             "Windows 无需辅助功能授权；向管理员窗口上屏受 UIPI 限制时会提示并落历史。"
         } else {
-            "用于全局热键监听与逐句合成键入；未授权时定稿降级暂存剪贴板。"
+            "用于 CGEventPost 逐句合成键入上屏；未授权时定稿降级暂存剪贴板。"
         };
-        setting_row(ui, "辅助功能权限", Some(ax_sub), |ui| {
-            if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
-                actions.push(SettingAction::OpenSystemSettings(
-                    SystemSettingsPane::Accessibility,
-                ));
-            }
-            theme::tag_pill(ui, ax_label, ax_fg, ax_bg);
-        });
-        row_divider(ui);
         setting_row(
             ui,
-            "权限状态同步",
-            Some("在系统设置修改权限后，点击刷新即时复检（部分 macOS 辅助功能变更需重启应用）。"),
+            "3. 辅助功能权限（Privacy_Accessibility）",
+            Some(ax_sub),
             |ui| {
-                if theme::action_button(ui, "刷新权限状态", None, false, true).clicked() {
-                    actions.push(SettingAction::RefreshPermissions);
+                if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
+                    actions.push(SettingAction::OpenSystemSettings(
+                        SystemSettingsPane::Accessibility,
+                    ));
                 }
+                if !cfg!(windows)
+                    && !ax_granted
+                    && theme::compact_button(ui, "请求授权", true, true).clicked()
+                {
+                    actions.push(SettingAction::RequestAccessibilityPermission);
+                }
+                theme::tag_pill(ui, ax_label, ax_fg, ax_bg);
             },
         );
+        row_divider(ui);
+
+        let tap_ok = model.hotkey_diagnostics.simulated_only
+            || model.hotkey_diagnostics.is_effectively_active();
+        let (tap_fg, tap_bg) = if tap_ok {
+            (theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG)
+        } else {
+            (theme::STATUS_BAD_FG, theme::STATUS_BAD_BG)
+        };
+        let tap_sub = model
+            .hotkey_diagnostics
+            .last_error
+            .as_deref()
+            .unwrap_or(model.hotkey_status_text);
+        setting_row(ui, "全局热键监听状态", Some(tap_sub), |ui| {
+            if theme::compact_button(ui, "打开诊断", false, true).clicked() {
+                *model.tab = Tab::Advanced;
+            }
+            if theme::action_button(ui, "刷新并重连热键", None, false, true).clicked() {
+                actions.push(SettingAction::RefreshPermissions);
+            }
+            theme::tag_pill(ui, model.hotkey_diagnostics.tap_state_label(), tap_fg, tap_bg);
+        });
     });
+    if !cfg!(windows) {
+        ui.add_space(8.0);
+        notice_banner(
+            ui,
+            "提示：切回本窗口时会自动复检权限并尝试重连热键监听。当前安装包使用本地 ad-hoc 签名，若重装/升级新版后系统设置仍勾选旧条目但此处显示「未授权」，请在「输入监控 / 辅助功能」列表中选中 LexVox 点「−」移除再重新勾选，并从托盘退出重启 LexVox。",
+            theme::TEXT_SECONDARY,
+            theme::BG_PANEL_SUBTLE,
+        );
+    }
 
     section_heading(ui, "当前环境");
     card(ui, |ui| {
@@ -788,6 +874,39 @@ fn page_listen(
             });
         });
     });
+
+    // 若全局热键 Tap 未建成、缺监听权限或被禁用，在聆听页顶部醒目提示并给一键跳转（绝不静默失效）
+    if !(model.hotkey_diagnostics.simulated_only
+        || model.hotkey_diagnostics.is_effectively_active())
+    {
+        ui.add_space(10.0);
+        theme::notice_frame(theme::STATUS_BAD_BG, theme::STATUS_BAD_FG).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let err_msg = model
+                    .hotkey_diagnostics
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("全局热键监听（CGEventTap）尚未建立，按 Fn 键暂时不会生效。");
+                ui.label(theme::text_regular(
+                    err_msg,
+                    theme::FONT_CONTROL,
+                    theme::STATUS_BAD_FG,
+                ));
+                if !cfg!(windows)
+                    && !model.input_monitoring_trusted
+                    && theme::compact_button(ui, "打开输入监控设置", true, true).clicked()
+                {
+                    actions.push(SettingAction::OpenSystemSettings(
+                        SystemSettingsPane::InputMonitoring,
+                    ));
+                }
+                if theme::compact_button(ui, "查看诊断", false, true).clicked() {
+                    *model.tab = Tab::Advanced;
+                }
+            });
+        });
+    }
 
     // 首次启动键盘检测引导与探测结果反馈（spec §2.3 第 2 点）
     match model.probe_verdict {
@@ -986,6 +1105,98 @@ fn page_listen(
 
     section_heading(ui, "设备与提示");
     card(ui, |ui| {
+        // 显式区分：无权限 / 无可用设备 / 设备启动失败 / 设备就绪
+        let (mh_fg, mh_bg) = match model.mic_health {
+            MicHealthStatus::Ready { .. } => (theme::STATUS_GOOD_FG, theme::STATUS_GOOD_BG),
+            MicHealthStatus::PermissionRequired(MicPermissionStatus::NotDetermined) => {
+                (theme::STATUS_WARN_FG, theme::STATUS_WARN_BG)
+            }
+            _ => (theme::STATUS_BAD_FG, theme::STATUS_BAD_BG),
+        };
+        setting_row(
+            ui,
+            "麦克风链路状态",
+            Some(&model.mic_health.detail()),
+            |ui| {
+                match model.mic_health {
+                    MicHealthStatus::PermissionRequired(MicPermissionStatus::NotDetermined) => {
+                        if theme::compact_button(ui, "请求麦克风权限", true, true).clicked() {
+                            actions.push(SettingAction::RequestMicrophonePermission);
+                        }
+                    }
+                    MicHealthStatus::PermissionRequired(_) => {
+                        if theme::compact_button(ui, "打开麦克风设置", true, true).clicked() {
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::Microphone,
+                            ));
+                        }
+                    }
+                    MicHealthStatus::NoInputDevice | MicHealthStatus::StreamFailed(_) => {
+                        if theme::compact_button(ui, "重新检测设备", false, true).clicked() {
+                            actions.push(SettingAction::RefreshInputDevices);
+                        }
+                    }
+                    MicHealthStatus::Ready { .. } => {}
+                }
+                theme::tag_pill(ui, model.mic_health.short_label(), mh_fg, mh_bg);
+            },
+        );
+        row_divider(ui);
+
+        // 实时麦克风电平表（设置页试音 + 听写期间同步反映实时电平）
+        let mon = model.mic_monitor_snapshot;
+        let effective_rms = if model.live_pipeline_active {
+            model.live_audio_level
+        } else if mon.running {
+            mon.rms
+        } else {
+            0.0
+        };
+        let effective_peak = if model.live_pipeline_active {
+            model.live_audio_level
+        } else if mon.running {
+            mon.peak
+        } else {
+            0.0
+        };
+        let effective_db = if model.live_pipeline_active || mon.running {
+            rms_to_dbfs(effective_rms)
+        } else {
+            -60.0
+        };
+        let meter_sub = if let Some(err) = &mon.last_error {
+            format!("测音流启动失败：{err}")
+        } else if model.live_pipeline_active {
+            format!("听写中实时电平：{effective_db:.1} dBFS（RMS {effective_rms:.4}）")
+        } else if mon.running {
+            if mon.frames_received >= 24 && mon.non_zero_frames == 0 {
+                format!(
+                    "测音中（已收 {} 帧，但全部为 0.0）：请检查系统输入音量或麦克风静音开关。",
+                    mon.frames_received
+                )
+            } else {
+                format!(
+                    "测音中（{}）：{effective_db:.1} dBFS · RMS {effective_rms:.4} · Peak {effective_peak:.4} · 帧数 {}（有效 {}）",
+                    mon.device_name, mon.frames_received, mon.non_zero_frames
+                )
+            }
+        } else {
+            "点击「开始测音」可实时检测麦克风输入电平（仅测音不识别、不落盘）。".to_owned()
+        };
+        setting_row(ui, "麦克风输入电平表", Some(&meter_sub), |ui| {
+            let can_toggle = !model.live_pipeline_active;
+            let btn_lbl = if mon.running {
+                "停止测音"
+            } else {
+                "开始测音"
+            };
+            if theme::compact_button(ui, btn_lbl, mon.running, can_toggle).clicked() {
+                actions.push(SettingAction::ToggleMicMonitor);
+            }
+            paint_mic_level_bar(ui, effective_rms, effective_peak, mon.running || model.live_pipeline_active);
+        });
+        row_divider(ui);
+
         setting_row(
             ui,
             "麦克风设备",
@@ -2041,12 +2252,12 @@ fn page_input(
         );
     });
 
-    section_heading(ui, "上屏权限状态");
+    section_heading(ui, "输入与上屏所需系统权限（实时状态）");
     card(ui, |ui| {
-        let granted = model.accessibility_permission.is_granted();
+        let ax_granted = model.accessibility_permission.is_granted();
         setting_row(
             ui,
-            "系统上屏权限",
+            "辅助功能权限（逐句键入 / Cmd+V 粘贴）",
             Some(&model.accessibility_permission.summary()),
             |ui| {
                 if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
@@ -2054,18 +2265,101 @@ fn page_input(
                         SystemSettingsPane::Accessibility,
                     ));
                 }
-                if theme::compact_button(ui, "刷新", false, true).clicked() {
-                    actions.push(SettingAction::RefreshPermissions);
+                if !cfg!(windows)
+                    && !ax_granted
+                    && theme::compact_button(ui, "请求授权", true, true).clicked()
+                {
+                    actions.push(SettingAction::RequestAccessibilityPermission);
                 }
                 theme::tag_pill(
                     ui,
-                    if granted { "已就绪" } else { "需授权" },
-                    if granted {
+                    if ax_granted { "已授权" } else { "未授权" },
+                    if ax_granted {
                         theme::STATUS_GOOD_FG
                     } else {
                         theme::STATUS_BAD_FG
                     },
-                    if granted {
+                    if ax_granted {
+                        theme::STATUS_GOOD_BG
+                    } else {
+                        theme::STATUS_BAD_BG
+                    },
+                );
+            },
+        );
+        row_divider(ui);
+
+        let im_granted = model.input_monitoring_trusted;
+        let im_desc = if cfg!(windows) {
+            "Windows 无需单独授予输入监控权限。"
+        } else if im_granted {
+            "已授权（CGEventTap 可监听全局 Fn / Option + Space 热键）。"
+        } else {
+            "未授权：请前往「系统设置 → 隐私与安全性 → 输入监控」勾选 LexVox，否则按 Fn 无反应。"
+        };
+        setting_row(
+            ui,
+            "输入监控权限（全局热键 CGEventTap）",
+            Some(im_desc),
+            |ui| {
+                if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
+                    actions.push(SettingAction::OpenSystemSettings(
+                        SystemSettingsPane::InputMonitoring,
+                    ));
+                }
+                if !cfg!(windows)
+                    && !im_granted
+                    && theme::compact_button(ui, "请求授权", true, true).clicked()
+                {
+                    actions.push(SettingAction::RequestInputMonitoringPermission);
+                }
+                theme::tag_pill(
+                    ui,
+                    if im_granted { "已授权" } else { "未授权" },
+                    if im_granted {
+                        theme::STATUS_GOOD_FG
+                    } else {
+                        theme::STATUS_BAD_FG
+                    },
+                    if im_granted {
+                        theme::STATUS_GOOD_BG
+                    } else {
+                        theme::STATUS_BAD_BG
+                    },
+                );
+            },
+        );
+        row_divider(ui);
+
+        let mic_ok = matches!(
+            model.mic_permission,
+            MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
+        );
+        setting_row(
+            ui,
+            "麦克风权限（语音采集）",
+            Some(&model.mic_health.detail()),
+            |ui| {
+                if theme::action_button(ui, "打开系统设置", None, false, true).clicked() {
+                    actions.push(SettingAction::OpenSystemSettings(
+                        SystemSettingsPane::Microphone,
+                    ));
+                }
+                if !mic_ok && theme::compact_button(ui, "请求授权", true, true).clicked() {
+                    actions.push(SettingAction::RequestMicrophonePermission);
+                }
+                if theme::compact_button(ui, "刷新全部", false, true).clicked() {
+                    actions.push(SettingAction::RefreshPermissions);
+                }
+                theme::tag_pill(
+                    ui,
+                    model.mic_permission.label(),
+                    if mic_ok {
+                        theme::STATUS_GOOD_FG
+                    } else {
+                        theme::STATUS_BAD_FG
+                    },
+                    if mic_ok {
                         theme::STATUS_GOOD_BG
                     } else {
                         theme::STATUS_BAD_BG
@@ -2613,12 +2907,289 @@ fn page_advanced(
     model: &mut SettingsModel<'_>,
     actions: &mut Vec<SettingAction>,
 ) {
+    // 顶部实时诊断区（1 分钟自查，托盘「权限与诊断…」直达；绝不含录音与转写内容）
     ui.label(theme::text_semibold(
-        "引擎与性能",
+        "实时权限与链路诊断（1 分钟自查 · 不含录音与转写内容）",
         theme::FONT_SECTION_TITLE,
         theme::TEXT_PRIMARY,
     ));
     ui.add_space(8.0);
+    card(ui, |ui| {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(18, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // 三项权限速览条
+                ui.horizontal_wrapped(|ui| {
+                    let mic_ok = matches!(
+                        model.mic_permission,
+                        MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
+                    );
+                    theme::tag_pill(
+                        ui,
+                        &format!("麦克风：{}", model.mic_permission.label()),
+                        if mic_ok {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_BAD_FG
+                        },
+                        if mic_ok {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_BAD_BG
+                        },
+                    );
+                    theme::tag_pill(
+                        ui,
+                        if model.input_monitoring_trusted {
+                            "输入监控：已授权"
+                        } else {
+                            "输入监控：未授权"
+                        },
+                        if model.input_monitoring_trusted {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_BAD_FG
+                        },
+                        if model.input_monitoring_trusted {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_BAD_BG
+                        },
+                    );
+                    let ax_ok = model.accessibility_permission.is_granted();
+                    theme::tag_pill(
+                        ui,
+                        if ax_ok {
+                            "辅助功能：已授权"
+                        } else {
+                            "辅助功能：未授权"
+                        },
+                        if ax_ok {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_BAD_FG
+                        },
+                        if ax_ok {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_BAD_BG
+                        },
+                    );
+                    let tap_ok = model.hotkey_diagnostics.simulated_only
+                        || model.hotkey_diagnostics.is_effectively_active();
+                    theme::tag_pill(
+                        ui,
+                        &format!("热键 Tap：{}", model.hotkey_diagnostics.tap_state_label()),
+                        if tap_ok {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_BAD_FG
+                        },
+                        if tap_ok {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_BAD_BG
+                        },
+                    );
+                });
+
+                // 快捷操作栏
+                ui.horizontal_wrapped(|ui| {
+                    if theme::compact_button(ui, "刷新并重连热键", true, true).clicked() {
+                        actions.push(SettingAction::RefreshPermissions);
+                    }
+                    if theme::compact_button(ui, "合成 Fn 自测", false, true).clicked() {
+                        actions.push(SettingAction::RunSyntheticFnSelfTest {
+                            dispatch_to_pipeline: false,
+                        });
+                    }
+                    if theme::compact_button(
+                        ui,
+                        "合成 Fn 触发录音测试",
+                        false,
+                        !model.live_pipeline_active,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SettingAction::RunSyntheticFnSelfTest {
+                            dispatch_to_pipeline: true,
+                        });
+                    }
+                    if theme::compact_button(
+                        ui,
+                        if model.mic_monitor_snapshot.running {
+                            "停止测音"
+                        } else {
+                            "测麦克风电平"
+                        },
+                        model.mic_monitor_snapshot.running,
+                        !model.live_pipeline_active,
+                    )
+                    .clicked()
+                    {
+                        actions.push(SettingAction::ToggleMicMonitor);
+                    }
+                    if theme::compact_button(ui, "复制诊断摘要", false, true).clicked() {
+                        actions.push(SettingAction::CopyDiagnosticSummary);
+                    }
+                });
+
+                if !cfg!(windows) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::text_regular(
+                            "直达系统设置：",
+                            theme::FONT_CAPTION,
+                            theme::TEXT_SECONDARY,
+                        ));
+                        if theme::compact_button(ui, "麦克风", false, true).clicked() {
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::Microphone,
+                            ));
+                        }
+                        if theme::compact_button(ui, "输入监控", false, true).clicked() {
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::InputMonitoring,
+                            ));
+                        }
+                        if theme::compact_button(ui, "辅助功能", false, true).clicked() {
+                            actions.push(SettingAction::OpenSystemSettings(
+                                SystemSettingsPane::Accessibility,
+                            ));
+                        }
+                    });
+                }
+
+                // 详细诊断文本块（纯状态数据，不含录音与转写）
+                let hd = model.hotkey_diagnostics;
+                let mon = model.mic_monitor_snapshot;
+                let mode_str = match model.config.listen.activation_mode {
+                    ActivationModeSetting::PushToTalk => "按住说话 (PushToTalk)".to_owned(),
+                    ActivationModeSetting::Toggle => "点按切换 (Toggle)".to_owned(),
+                    ActivationModeSetting::HoldOrToggle => format!(
+                        "混合模式 (HoldOrToggle, 阈值 {} ms)",
+                        model.config.listen.hold_threshold_ms
+                    ),
+                };
+                let last_ev_time = hd
+                    .last_event_unix_ms
+                    .map(|ms| format!("unix_ms={ms}"))
+                    .unwrap_or_else(|| "无".to_owned());
+                let cur_rms = if model.live_pipeline_active {
+                    model.live_audio_level
+                } else {
+                    mon.rms
+                };
+                let cur_db = if model.live_pipeline_active || mon.running {
+                    rms_to_dbfs(cur_rms)
+                } else {
+                    -60.0
+                };
+                let diag_rows = [
+                    format!(
+                        "权限三态：麦克风={} | 输入监控={} | 辅助功能={}",
+                        model.mic_permission.label(),
+                        if model.input_monitoring_trusted {
+                            "已授权"
+                        } else {
+                            "未授权"
+                        },
+                        if model.accessibility_permission.is_granted() {
+                            "已授权"
+                        } else {
+                            "未授权"
+                        }
+                    ),
+                    format!(
+                        "热键 Tap：{}（created={} running={} enabled={} ticks={} 禁用超时={} 禁用输入={} 重启成功={} 重启失败={}）",
+                        hd.tap_state_label(),
+                        hd.tap_created,
+                        hd.tap_running,
+                        hd.tap_enabled,
+                        hd.runloop_ticks,
+                        hd.disabled_by_timeout_count,
+                        hd.disabled_by_user_input_count,
+                        hd.reenable_success_count,
+                        hd.reenable_failed_count
+                    ),
+                    format!(
+                        "触发配置：主键={} | 备用={} | 模式={} | FnLock反转自适应={}",
+                        model.config.listen.primary_key.label(),
+                        model.config.listen.fallback_key.label(),
+                        mode_str,
+                        if hd.fn_lock_inverted_detected {
+                            "已启用反转兼容"
+                        } else {
+                            "正常"
+                        }
+                    ),
+                    format!(
+                        "最近按键事件（{}）：{}",
+                        last_ev_time, hd.last_event_summary
+                    ),
+                    format!(
+                        "麦克风链路：{}（{}）| 电平：{:.1} dBFS (RMS {:.4}, Peak {:.4}, 帧 {} / 有效 {})",
+                        model.mic_health.short_label(),
+                        model.mic_health.detail(),
+                        cur_db,
+                        cur_rms,
+                        mon.peak,
+                        mon.frames_received,
+                        mon.non_zero_frames
+                    ),
+                    format!(
+                        "应用身份：LexVox v{} | Bundle ID={} | 可执行文件={}",
+                        env!("CARGO_PKG_VERSION"),
+                        model.bundle_id,
+                        model.exe_path
+                    ),
+                ];
+
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL_SUBTLE)
+                    .stroke(Stroke::new(1.0, theme::BORDER_LINE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for line in diag_rows {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line)
+                                        .font(theme::font_mono(theme::FONT_CAPTION))
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if let Some(err) = &hd.last_error {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("热键错误：{err}"))
+                                        .font(theme::font_mono(theme::FONT_CAPTION))
+                                        .color(theme::STATUS_BAD_FG),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if let Some(st) = model.last_self_test {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("合成 Fn 自测：{}", st.summary))
+                                        .font(theme::font_mono(theme::FONT_CAPTION))
+                                        .color(theme::STATUS_GOOD_FG),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+    });
+
+    section_heading(ui, "引擎与性能");
     card(ui, |ui| {
         setting_row(
             ui,
@@ -2990,6 +3561,48 @@ fn page_about(ui: &mut egui::Ui, model: &SettingsModel<'_>) {
                 );
             });
     });
+}
+
+/// 绘制实时麦克风输入电平条（-60..0 dBFS，绿→黄→红分段）。
+fn paint_mic_level_bar(ui: &mut egui::Ui, rms: f32, peak: f32, active: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 14.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), theme::BG_PANEL_SUBTLE);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, theme::BORDER_LINE),
+        egui::StrokeKind::Inside,
+    );
+    if !active {
+        return;
+    }
+    let db = rms_to_dbfs(rms);
+    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let fill_w = (rect.width() - 4.0) * frac;
+    if fill_w > 1.0 {
+        let color = if db > -6.0 {
+            theme::STATUS_BAD_FG
+        } else if db > -18.0 {
+            theme::STATUS_WARN_FG
+        } else {
+            theme::STATUS_GOOD_FG
+        };
+        let fill_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + 2.0, rect.min.y + 2.0),
+            Vec2::new(fill_w, rect.height() - 4.0),
+        );
+        painter.rect_filled(fill_rect, CornerRadius::same(3), color);
+    }
+    let peak_db = rms_to_dbfs(peak);
+    let peak_frac = ((peak_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    if peak_frac > 0.02 {
+        let px = rect.min.x + 2.0 + (rect.width() - 4.0) * peak_frac;
+        painter.line_segment(
+            [Pos2::new(px, rect.min.y + 1.0), Pos2::new(px, rect.max.y - 1.0)],
+            Stroke::new(1.5, theme::TEXT_PRIMARY),
+        );
+    }
 }
 
 fn platform_trigger_key_settings() -> &'static [TriggerKeySetting] {

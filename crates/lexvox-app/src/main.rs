@@ -9,28 +9,36 @@ mod voice_icon;
 
 use assets::BrandTextures;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, ViewportBuilder, ViewportCommand};
+use floating::FloatingPermissionWarning;
 use lexvox_asr::{
     AsrEngine, AsrModel, LoadOptions, ModelFiles, TINYASR_LOCKED_REV, TinyAsrEngine,
     tinyasr_api_version,
 };
 use lexvox_audio::{
-    AudioSource, CpalMicSource, InputDeviceInfo, MicPermissionStatus, WavFileSource,
-    check_microphone_permission, list_input_devices,
+    AudioSource, CpalMicSource, InputDeviceInfo, MicHealthStatus, MicLevelMonitor,
+    MicLevelSnapshot, MicPermissionStatus, WavFileSource, check_microphone_permission,
+    classify_mic_health, list_input_devices, request_microphone_permission_blocking, rms_to_dbfs,
 };
 use lexvox_core::{
     AudioSourceFactory, PipelineConfig, PipelineHandle, PipelinePhase, PipelineRuntime,
     PipelineSnapshot, PreviewDisplayMode, RuntimeServices, VadConfig,
 };
-use lexvox_hotkey::{ActivationMode, HotkeyController, ProbeVerdict, TriggerConfig};
-use lexvox_inject::{InjectionMode, PermissionStatus, PlatformInjector, TextInjector};
+use lexvox_hotkey::{
+    ActivationMode, HotkeyController, HotkeyDiagnostics, ProbeVerdict, TriggerConfig,
+    platform_input_monitoring_trusted, request_input_monitoring_permission,
+};
+use lexvox_inject::{
+    InjectionMode, PermissionStatus, PlatformInjector, TextInjector,
+    request_accessibility_permission,
+};
 use lexvox_lexicon::{LEXICON_SOURCE_COMMIT, LegalLexicon, LexiconStats, PostProcessor};
 use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
 use lexvox_store::{
     ActivationModeSetting, AppConfig, AudioCacheStore, AuditHistoryStore, AuditRecord,
     BlacklistStore, CacheEntry, CacheUsage, ConfigStore, DiagnosticLogger, LogLevel, StoreDirs,
-    UserLexiconStore, format_bytes, resolve_cache_dir, validate_writable_dir,
+    UserLexiconStore, format_bytes, redact_user_paths, resolve_cache_dir, validate_writable_dir,
 };
-use platform::FilePickKind;
+use platform::{FilePickKind, SystemSettingsPane};
 use settings::{SettingAction, SettingsModel, SettingsUiState, Tab, from_hotkey_key, to_hotkey_key};
 use std::{
     env,
@@ -49,6 +57,8 @@ use tray_icon::{
 };
 use voice_icon::{VoiceAnimConfig, VoiceState};
 
+const APP_BUNDLE_ID: &str = "com.lexvox.app";
+
 #[derive(Clone, Debug)]
 struct LaunchArgs {
     audio_file: Option<PathBuf>,
@@ -60,6 +70,10 @@ struct LaunchArgs {
     low_cpu: Option<bool>,
     threads: Option<usize>,
     simulated_hotkey: bool,
+    no_permission_prompt: bool,
+    self_test: bool,
+    mic_probe_ms: Option<u64>,
+    exit_after_ms: Option<u64>,
     exit_after_done_ms: Option<u64>,
     pause_after_partial_ms: Option<u64>,
     data_dir: Option<PathBuf>,
@@ -79,6 +93,10 @@ impl Default for LaunchArgs {
             low_cpu: None,
             threads: None,
             simulated_hotkey: false,
+            no_permission_prompt: false,
+            self_test: false,
+            mic_probe_ms: None,
+            exit_after_ms: None,
             exit_after_done_ms: None,
             pause_after_partial_ms: None,
             data_dir: None,
@@ -86,6 +104,64 @@ impl Default for LaunchArgs {
             smoke_textbox: false,
         }
     }
+}
+
+/// 根据当前三项权限与热键 Tap 状态，决定悬浮窗是否显示显式告警与深链接（纯函数可单测）。
+fn compute_floating_permission_warning(
+    mic_permission: MicPermissionStatus,
+    input_monitoring_trusted: bool,
+    accessibility_granted: bool,
+    hotkey_diag: &HotkeyDiagnostics,
+    audio_file_mode: bool,
+) -> Option<FloatingPermissionWarning> {
+    if !audio_file_mode
+        && matches!(
+            mic_permission,
+            MicPermissionStatus::NotDetermined
+                | MicPermissionStatus::Denied
+                | MicPermissionStatus::Restricted
+        )
+    {
+        return Some(FloatingPermissionWarning {
+            badge: "需麦克风权限".to_owned(),
+            message: format!(
+                "麦克风权限{}，按触发键无法采集语音。请点击右侧打开系统设置允许 LexVox。",
+                mic_permission.label()
+            ),
+            target_pane: SystemSettingsPane::Microphone,
+            button_label: "打开麦克风设置".to_owned(),
+        });
+    }
+
+    if !(hotkey_diag.simulated_only || hotkey_diag.is_effectively_active()) {
+        let (target_pane, btn) = if !input_monitoring_trusted {
+            (SystemSettingsPane::InputMonitoring, "打开输入监控设置")
+        } else {
+            (SystemSettingsPane::Accessibility, "打开辅助功能设置")
+        };
+        let msg = hotkey_diag.last_error.clone().unwrap_or_else(|| {
+            "全局热键监听（CGEventTap）未激活，按 Fn 键暂时无响应，请授予输入监控/辅助功能权限。"
+                .to_owned()
+        });
+        return Some(FloatingPermissionWarning {
+            badge: "热键未就绪".to_owned(),
+            message: msg,
+            target_pane,
+            button_label: btn.to_owned(),
+        });
+    }
+
+    if !cfg!(windows) && !accessibility_granted {
+        return Some(FloatingPermissionWarning {
+            badge: "上屏需授权".to_owned(),
+            message: "未授予「辅助功能」权限，录音定稿后将降级暂存剪贴板；请开启辅助功能以直接键入上屏。"
+                .to_owned(),
+            target_pane: SystemSettingsPane::Accessibility,
+            button_label: "打开辅助功能设置".to_owned(),
+        });
+    }
+
+    None
 }
 
 fn default_asr_threads() -> usize {
@@ -180,6 +256,22 @@ fn parse_launch_args() -> LaunchArgs {
                 }
             }
             "--simulated-hotkey" => cfg.simulated_hotkey = true,
+            "--no-permission-prompt" => cfg.no_permission_prompt = true,
+            "--self-test" => cfg.self_test = true,
+            "--mic-probe-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse()
+                {
+                    cfg.mic_probe_ms = Some(ms);
+                }
+            }
+            "--exit-after-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse()
+                {
+                    cfg.exit_after_ms = Some(ms);
+                }
+            }
             "--exit-after-done-ms" => {
                 if let Some(v) = args.next()
                     && let Ok(ms) = v.parse()
@@ -508,17 +600,20 @@ fn configure_fonts(ctx: &egui::Context) -> io::Result<()> {
     Ok(())
 }
 
-fn tray() -> Result<TrayIcon, Box<dyn Error + Send + Sync>> {
+fn tray() -> Result<(TrayIcon, MenuItem), Box<dyn Error + Send + Sync>> {
+    let status = MenuItem::with_id("status", "状态：初始化中…", false, None);
     let settings = MenuItem::with_id("settings", "设置…", true, None);
+    let diagnostics = MenuItem::with_id("diagnostics", "权限与诊断…", true, None);
     let quit = MenuItem::with_id("quit", "退出 LexVox", true, None);
-    let menu = Menu::with_items(&[&settings, &quit])?;
+    let menu = Menu::with_items(&[&status, &settings, &diagnostics, &quit])?;
     let icon = assets::tray_icon_rgba();
-    Ok(TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("LexVox · 法锤语音输入法")
         .with_icon(Icon::from_rgba(icon.rgba, icon.width, icon.height)?)
         .with_icon_as_template(false)
-        .build()?)
+        .build()?;
+    Ok((tray, status))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -533,6 +628,7 @@ enum Event {
     Menu(MenuEvent),
     Scanned(Vec<Row>),
     InputDevices(Vec<InputDeviceInfo>),
+    MicPermissionResolved(MicPermissionStatus),
     ModelLoaded {
         id: String,
         label: String,
@@ -549,6 +645,8 @@ enum Event {
 
 struct Shell {
     _tray: TrayIcon,
+    tray_status_item: MenuItem,
+    last_tray_status_text: String,
     launch: LaunchArgs,
     store_dirs: StoreDirs,
     config_store: ConfigStore,
@@ -583,8 +681,18 @@ struct Shell {
     hotkey_status_text: String,
     audio_status_text: String,
     mic_permission: MicPermissionStatus,
+    input_monitoring_trusted: bool,
     accessibility_permission: PermissionStatus,
     input_devices: Vec<InputDeviceInfo>,
+    devices_enumerated: bool,
+    last_mic_stream_error: Option<String>,
+    mic_monitor: Option<MicLevelMonitor>,
+    mic_monitor_snapshot: MicLevelSnapshot,
+    last_perm_poll: Instant,
+    was_any_focused: bool,
+    exe_path_display: String,
+    self_test_ran: bool,
+    mic_probe_done: bool,
     message: String,
     textures: BrandTextures,
     voice_state: VoiceState,
@@ -695,7 +803,52 @@ impl Shell {
         let model_slot: Arc<ModelSlot<Arc<dyn AsrModel>>> = Arc::new(ModelSlot::new());
         let preferred_mic = Arc::new(Mutex::new(app_cfg.listen.mic_device.clone()));
         let mic_permission = check_microphone_permission();
+        let mut input_monitoring_trusted = platform_input_monitoring_trusted();
+        let injector: Arc<dyn TextInjector> = Arc::new(PlatformInjector::new());
+        let mut accessibility_permission = injector.check_permission();
         let input_devices: Vec<InputDeviceInfo> = Vec::new();
+        let exe_path_display = env::current_exe()
+            .map(|p| redact_user_paths(&p.display().to_string()))
+            .unwrap_or_else(|_| "未知".to_owned());
+
+        // 首次启动 / 未授权时通过官方系统 API 主动触发授权路径（绝不用假弹窗冒充系统弹窗；
+        // 自动化冒烟或显式 --no-permission-prompt 时跳过交互提示，防止无人值守阻塞）。
+        let should_prompt_permissions =
+            !launch.simulated_hotkey && !launch.auto_trigger && !launch.no_permission_prompt;
+        if should_prompt_permissions {
+            if mic_permission == MicPermissionStatus::NotDetermined {
+                diag_logger.log(
+                    LogLevel::Info,
+                    "perm",
+                    "麦克风权限为 NotDetermined，后台主动调用 AVCaptureDevice.requestAccessForMediaType:",
+                );
+                let mic_notify = notify.clone();
+                let _ = thread::Builder::new()
+                    .name("lexvox-mic-auth".into())
+                    .spawn(move || {
+                        let resolved = request_microphone_permission_blocking();
+                        mic_notify(Event::MicPermissionResolved(resolved));
+                    });
+            }
+            if !input_monitoring_trusted {
+                diag_logger.log(
+                    LogLevel::Info,
+                    "perm",
+                    "输入监控未授权，主动调用 CGRequestListenEventAccess 触发系统提示并登记应用",
+                );
+                input_monitoring_trusted = request_input_monitoring_permission();
+            }
+            if !accessibility_permission.is_granted() {
+                diag_logger.log(
+                    LogLevel::Info,
+                    "perm",
+                    "辅助功能未授权，主动调用 AXIsProcessTrustedWithOptions(Prompt=true) 触发系统提示并登记应用",
+                );
+                let _ = request_accessibility_permission();
+                accessibility_permission = injector.check_permission();
+            }
+        }
+
         // macOS 在未获麦克风授权前枚举 cpal::input_devices 会触发 AudioUnit TCC 阻塞主线程；
         // 仅在已授权（或非 macOS）时后台异步枚举输入设备，确保冷启动与窗口首帧零阻塞。
         if matches!(
@@ -752,10 +905,27 @@ impl Shell {
         } else {
             HotkeyController::start(primary_key, fallback_key)
         };
-        let hotkey_status_text = hotkey.status().summary();
-
-        let injector: Arc<dyn TextInjector> = Arc::new(PlatformInjector::new());
-        let accessibility_permission = injector.check_permission();
+        let hotkey_status_text = hotkey.live_status().summary();
+        let initial_hotkey_diag = hotkey.diagnostics();
+        diag_logger.log(
+            if initial_hotkey_diag.simulated_only
+                || (initial_hotkey_diag.tap_created && initial_hotkey_diag.tap_enabled)
+            {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            "perm",
+            &format!(
+                "启动权限与热键状态：mic={:?} input_monitoring={} accessibility={} tap_created={} tap_enabled={} error={:?}",
+                mic_permission,
+                input_monitoring_trusted,
+                accessibility_permission.is_granted(),
+                initial_hotkey_diag.tap_created,
+                initial_hotkey_diag.tap_enabled,
+                initial_hotkey_diag.last_error
+            ),
+        );
 
         let pipeline_cfg = build_pipeline_config(&app_cfg);
         let trigger_cfg = build_trigger_config(&app_cfg);
@@ -820,9 +990,12 @@ impl Shell {
         let settings_open = !launch.no_settings;
         let tab = launch.initial_tab.unwrap_or(Tab::Listen);
         let ui_state = SettingsUiState::new(&store_dirs, &app_cfg);
+        let (tray_icon, tray_status_item) = tray()?;
 
-        Ok(Self {
-            _tray: tray()?,
+        let mut shell = Self {
+            _tray: tray_icon,
+            tray_status_item,
+            last_tray_status_text: String::new(),
             launch,
             store_dirs,
             config_store,
@@ -857,8 +1030,18 @@ impl Shell {
             hotkey_status_text,
             audio_status_text,
             mic_permission,
+            input_monitoring_trusted,
             accessibility_permission,
             input_devices,
+            devices_enumerated: false,
+            last_mic_stream_error: None,
+            mic_monitor: None,
+            mic_monitor_snapshot: MicLevelSnapshot::default(),
+            last_perm_poll: Instant::now(),
+            was_any_focused: true,
+            exe_path_display,
+            self_test_ran: false,
+            mic_probe_done: false,
             message,
             textures,
             voice_state: VoiceState::Idle,
@@ -872,7 +1055,207 @@ impl Shell {
             logged_done: false,
             done_at: None,
             smoke_textbox_content: String::new(),
-        })
+        };
+        shell.update_tray_status();
+        Ok(shell)
+    }
+
+    fn current_mic_health(&self) -> MicHealthStatus {
+        let stream_err = self
+            .mic_monitor_snapshot
+            .last_error
+            .as_deref()
+            .or(self.last_mic_stream_error.as_deref());
+        classify_mic_health(
+            self.mic_permission,
+            self.config_store.get().listen.mic_device.as_deref(),
+            &self.input_devices,
+            self.devices_enumerated,
+            stream_err,
+        )
+    }
+
+    fn floating_permission_warning(&self) -> Option<FloatingPermissionWarning> {
+        compute_floating_permission_warning(
+            self.mic_permission,
+            self.input_monitoring_trusted,
+            self.accessibility_permission.is_granted(),
+            &self.snapshot.hotkey_diagnostics,
+            self.launch.audio_file.is_some(),
+        )
+    }
+
+    fn update_tray_status(&mut self) {
+        let next = if self.snapshot.phase == PipelinePhase::Listening {
+            "状态：正在聆听…".to_owned()
+        } else if let Some(warn) = self.floating_permission_warning() {
+            format!("状态：{}（点「权限与诊断…」排查）", warn.badge)
+        } else {
+            format!(
+                "状态：待机就绪 · {}",
+                self.config_store.get().listen.primary_key.label()
+            )
+        };
+        if next != self.last_tray_status_text {
+            self.tray_status_item.set_text(&next);
+            self.last_tray_status_text = next;
+        }
+    }
+
+    fn stop_mic_monitor(&mut self) {
+        if let Some(mut mon) = self.mic_monitor.take() {
+            mon.stop();
+            self.mic_monitor_snapshot = mon.snapshot();
+            self.mic_monitor_snapshot.running = false;
+        }
+    }
+
+    fn spawn_input_device_enum(&self, ctx: &egui::Context) {
+        let tx = self.event_tx.clone();
+        let ctx_bg = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("lexvox-audio-enum".into())
+            .spawn(move || {
+                let _ = tx.send(Event::InputDevices(list_input_devices()));
+                ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
+            });
+    }
+
+    fn spawn_mic_permission_request(&self, ctx: &egui::Context) {
+        let tx = self.event_tx.clone();
+        let ctx_bg = ctx.clone();
+        self.diag_logger.log(
+            LogLevel::Info,
+            "perm",
+            "手动触发麦克风权限请求（AVCaptureDevice.requestAccessForMediaType:）",
+        );
+        let _ = thread::Builder::new()
+            .name("lexvox-mic-auth".into())
+            .spawn(move || {
+                let resolved = request_microphone_permission_blocking();
+                let _ = tx.send(Event::MicPermissionResolved(resolved));
+                ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
+            });
+    }
+
+    fn refresh_permissions_and_rebind(&mut self, ctx: &egui::Context, force_rebind: bool) {
+        let prev_mic = self.mic_permission;
+        let prev_im = self.input_monitoring_trusted;
+        let prev_ax = self.accessibility_permission.is_granted();
+
+        self.mic_permission = check_microphone_permission();
+        self.input_monitoring_trusted = platform_input_monitoring_trusted();
+        self.accessibility_permission = self.injector.check_permission();
+
+        if self.launch.audio_file.is_none() {
+            let mic_name = self
+                .config_store
+                .get()
+                .listen
+                .mic_device
+                .clone()
+                .unwrap_or_else(|| CpalMicSource::system_default().device_name());
+            self.audio_status_text = format!("{mic_name} · 权限：{}", self.mic_permission.label());
+        }
+
+        if self.mic_permission == MicPermissionStatus::Authorized
+            && (prev_mic != MicPermissionStatus::Authorized || !self.devices_enumerated)
+        {
+            self.last_mic_stream_error = None;
+            self.spawn_input_device_enum(ctx);
+        }
+
+        let tap_inactive = !(self.snapshot.hotkey_diagnostics.simulated_only
+            || self.snapshot.hotkey_diagnostics.is_effectively_active());
+        let perm_improved = (self.input_monitoring_trusted && !prev_im)
+            || (self.accessibility_permission.is_granted() && !prev_ax);
+
+        if !self.launch.simulated_hotkey
+            && !self.launch.auto_trigger
+            && (force_rebind || (tap_inactive && perm_improved))
+        {
+            self.pipeline.update_trigger_keys(
+                to_hotkey_key(self.config_store.get().listen.primary_key),
+                to_hotkey_key(self.config_store.get().listen.fallback_key),
+            );
+            self.diag_logger.log(
+                LogLevel::Info,
+                "perm",
+                &format!(
+                    "复检权限并重连热键：mic={:?} input_monitoring={} accessibility={}",
+                    self.mic_permission,
+                    self.input_monitoring_trusted,
+                    self.accessibility_permission.is_granted()
+                ),
+            );
+        }
+        self.update_tray_status();
+    }
+
+    fn format_diagnostic_summary(&self) -> String {
+        let hd = &self.snapshot.hotkey_diagnostics;
+        let mh = self.current_mic_health();
+        let mon = &self.mic_monitor_snapshot;
+        let cur_rms = if self.is_live_recording() {
+            self.snapshot.audio_level
+        } else {
+            mon.rms
+        };
+        let cur_db = if self.is_live_recording() || mon.running {
+            rms_to_dbfs(cur_rms)
+        } else {
+            -60.0
+        };
+        let raw = format!(
+            "App: LexVox v{}\nBundleId: {}\nExecutable: {}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nPermissions: mic={} | input_monitoring={} | accessibility={}\nHotkeyTap: {} (created={} running={} enabled={} ticks={} disabled_timeout={} disabled_input={} reenable_ok={} reenable_fail={})\nHotkeyError: {}\nTrigger: primary={} | fallback={} | mode={:?} | hold_ms={} | fn_lock_inverted={}\nLastKeyEvent: unix_ms={:?} | {}\nMicHealth: {} ({})\nMicLevel: {:.1} dBFS (rms={:.4} peak={:.4} frames={} non_zero={})\nSelfTest: {}\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            APP_BUNDLE_ID,
+            self.exe_path_display,
+            tinyasr_api_version(),
+            TINYASR_LOCKED_REV,
+            self.active_model_label,
+            self.active_model_id.as_deref().unwrap_or("none"),
+            self.mic_permission.label(),
+            self.input_monitoring_trusted,
+            self.accessibility_permission.is_granted(),
+            hd.tap_state_label(),
+            hd.tap_created,
+            hd.tap_running,
+            hd.tap_enabled,
+            hd.runloop_ticks,
+            hd.disabled_by_timeout_count,
+            hd.disabled_by_user_input_count,
+            hd.reenable_success_count,
+            hd.reenable_failed_count,
+            hd.last_error.as_deref().unwrap_or("none"),
+            self.config_store.get().listen.primary_key.label(),
+            self.config_store.get().listen.fallback_key.label(),
+            self.config_store.get().listen.activation_mode,
+            self.config_store.get().listen.hold_threshold_ms,
+            hd.fn_lock_inverted_detected,
+            hd.last_event_unix_ms,
+            hd.last_event_summary,
+            mh.short_label(),
+            mh.detail(),
+            cur_db,
+            cur_rms,
+            mon.peak,
+            mon.frames_received,
+            mon.non_zero_frames,
+            self.snapshot
+                .last_self_test
+                .as_ref()
+                .map(|r| r.summary.as_str())
+                .unwrap_or("未运行"),
+            &LEXICON_SOURCE_COMMIT[..8],
+            self.lexicon_stats.raw_term_count,
+            self.lexicon_stats.sector_count,
+            self.config_store.get().engine.low_cpu,
+            effective_threads(self.config_store.get().engine.threads),
+            self.config_store.get().advanced.log_level.label(),
+            self.store_dirs.root.display(),
+        );
+        redact_user_paths(&raw)
     }
 
     fn is_live_recording(&self) -> bool {
@@ -1141,19 +1524,82 @@ impl Shell {
                     }
                 },
                 SettingAction::RefreshPermissions => {
+                    self.refresh_permissions_and_rebind(ctx, true);
+                    self.ui_state.general_feedback = Some((
+                        true,
+                        format!(
+                            "已刷新权限并重连热键：麦克风={}，输入监控={}，辅助功能={}。",
+                            self.mic_permission.label(),
+                            if self.input_monitoring_trusted {
+                                "已授权"
+                            } else {
+                                "未授权"
+                            },
+                            if self.accessibility_permission.is_granted() {
+                                "已授权"
+                            } else {
+                                "未授权"
+                            }
+                        ),
+                    ));
+                }
+                SettingAction::RequestMicrophonePermission => {
                     self.mic_permission = check_microphone_permission();
-                    self.accessibility_permission = self.injector.check_permission();
-                    if self.launch.audio_file.is_none() {
-                        let mic_name = self
-                            .config_store
-                            .get()
-                            .listen
-                            .mic_device
-                            .clone()
-                            .unwrap_or_else(|| CpalMicSource::system_default().device_name());
-                        self.audio_status_text =
-                            format!("{mic_name} · 权限：{}", self.mic_permission.label());
+                    if self.mic_permission == MicPermissionStatus::NotDetermined {
+                        self.spawn_mic_permission_request(ctx);
+                        self.ui_state.general_feedback = Some((
+                            true,
+                            "已向 macOS 发起官方麦克风授权请求，请在系统弹窗中点击允许。".into(),
+                        ));
+                    } else if self.mic_permission != MicPermissionStatus::Authorized {
+                        let _ = platform::open_system_settings(SystemSettingsPane::Microphone);
+                        self.ui_state.general_feedback = Some((
+                            false,
+                            "系统已记录麦克风拒绝/限制态，不会重复弹窗；已为您打开系统设置「麦克风」页，请手动开启后返回。".into(),
+                        ));
                     }
+                }
+                SettingAction::RequestInputMonitoringPermission => {
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "perm",
+                        "手动触发输入监控授权请求（CGRequestListenEventAccess）",
+                    );
+                    let granted = request_input_monitoring_permission();
+                    self.input_monitoring_trusted = granted || platform_input_monitoring_trusted();
+                    if self.input_monitoring_trusted {
+                        self.refresh_permissions_and_rebind(ctx, true);
+                        self.ui_state.general_feedback =
+                            Some((true, "输入监控已授权并已重新连接全局热键监听。".into()));
+                    } else {
+                        let _ = platform::open_system_settings(SystemSettingsPane::InputMonitoring);
+                        self.ui_state.general_feedback = Some((
+                            false,
+                            "已触发系统输入监控授权并打开设置页：请勾选 LexVox（若已有旧条目请先点「−」移除再重新勾选，然后重启 LexVox）。".into(),
+                        ));
+                    }
+                    self.update_tray_status();
+                }
+                SettingAction::RequestAccessibilityPermission => {
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "perm",
+                        "手动触发辅助功能授权请求（AXIsProcessTrustedWithOptions Prompt=true）",
+                    );
+                    let _ = request_accessibility_permission();
+                    self.accessibility_permission = self.injector.check_permission();
+                    if self.accessibility_permission.is_granted() {
+                        self.refresh_permissions_and_rebind(ctx, true);
+                        self.ui_state.general_feedback =
+                            Some((true, "辅助功能已授权，可直接键入上屏。".into()));
+                    } else {
+                        let _ = platform::open_system_settings(SystemSettingsPane::Accessibility);
+                        self.ui_state.general_feedback = Some((
+                            false,
+                            "已触发系统辅助功能提示并打开设置页：请勾选 LexVox（升级重打包后若失效请先点「−」移除旧条目再重新勾选）。".into(),
+                        ));
+                    }
+                    self.update_tray_status();
                 }
                 SettingAction::OpenSystemSettings(pane) => {
                     if let Err(err) = platform::open_system_settings(pane) {
@@ -1197,22 +1643,19 @@ impl Shell {
                 }
                 SettingAction::RefreshInputDevices => {
                     self.mic_permission = check_microphone_permission();
+                    self.last_mic_stream_error = None;
                     if matches!(
                         self.mic_permission,
                         MicPermissionStatus::Authorized | MicPermissionStatus::Unknown
                     ) {
-                        let tx = self.event_tx.clone();
-                        let ctx_bg = ctx.clone();
-                        let _ = thread::Builder::new()
-                            .name("lexvox-audio-enum".into())
-                            .spawn(move || {
-                                let _ = tx.send(Event::InputDevices(list_input_devices()));
-                                ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
-                            });
+                        self.spawn_input_device_enum(ctx);
                     }
                 }
                 SettingAction::SaveMicDevice => {
                     self.save_config();
+                    self.last_mic_stream_error = None;
+                    let was_monitoring = self.mic_monitor.is_some();
+                    self.stop_mic_monitor();
                     let chosen = self.config_store.get().listen.mic_device.clone();
                     *self
                         .preferred_mic
@@ -1220,9 +1663,64 @@ impl Shell {
                         .unwrap_or_else(|e| e.into_inner()) = chosen.clone();
                     if self.launch.audio_file.is_none() {
                         let name = chosen
+                            .clone()
                             .unwrap_or_else(|| CpalMicSource::system_default().device_name());
                         self.audio_status_text =
                             format!("{name} · 权限：{}", self.mic_permission.label());
+                    }
+                    if was_monitoring {
+                        match MicLevelMonitor::start(chosen) {
+                            Ok(mon) => {
+                                self.mic_monitor_snapshot = mon.snapshot();
+                                self.mic_monitor = Some(mon);
+                            }
+                            Err(err) => {
+                                self.last_mic_stream_error = Some(err.to_string());
+                                self.mic_monitor_snapshot.last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                SettingAction::ToggleMicMonitor => {
+                    if self.mic_monitor.is_some() {
+                        self.stop_mic_monitor();
+                    } else if !self.is_live_recording() {
+                        self.mic_permission = check_microphone_permission();
+                        self.last_mic_stream_error = None;
+                        if self.mic_permission == MicPermissionStatus::NotDetermined {
+                            self.spawn_mic_permission_request(ctx);
+                            self.mic_monitor_snapshot.last_error = Some(
+                                "尚未授予麦克风权限，已发起系统授权请求，允许后请再次点击开始测音。"
+                                    .to_owned(),
+                            );
+                        } else {
+                            let chosen = self.config_store.get().listen.mic_device.clone();
+                            match MicLevelMonitor::start(chosen) {
+                                Ok(mon) => {
+                                    self.mic_monitor_snapshot = mon.snapshot();
+                                    self.mic_monitor = Some(mon);
+                                    self.diag_logger.log(
+                                        LogLevel::Info,
+                                        "audio",
+                                        &format!(
+                                            "启动设置页麦克风实时测音设备：{}",
+                                            self.mic_monitor_snapshot.device_name
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    self.last_mic_stream_error = Some(msg.clone());
+                                    self.mic_monitor_snapshot.running = false;
+                                    self.mic_monitor_snapshot.last_error = Some(msg.clone());
+                                    self.diag_logger.log(
+                                        LogLevel::Warn,
+                                        "audio",
+                                        &format!("麦克风实时测音启动失败：{msg}"),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 SettingAction::SaveChimeAndFloating => {
@@ -1616,21 +2114,7 @@ impl Shell {
                     );
                 }
                 SettingAction::ExportDiagnosticLog(dest) => {
-                    let header = format!(
-                        "App: LexVox v{}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
-                        env!("CARGO_PKG_VERSION"),
-                        tinyasr_api_version(),
-                        TINYASR_LOCKED_REV,
-                        self.active_model_label,
-                        self.active_model_id.as_deref().unwrap_or("none"),
-                        &LEXICON_SOURCE_COMMIT[..8],
-                        self.lexicon_stats.raw_term_count,
-                        self.lexicon_stats.sector_count,
-                        self.config_store.get().engine.low_cpu,
-                        effective_threads(self.config_store.get().engine.threads),
-                        self.config_store.get().advanced.log_level.label(),
-                        self.store_dirs.root.display(),
-                    );
+                    let header = self.format_diagnostic_summary();
                     match self.diag_logger.export_redacted(&dest, &header) {
                         Ok(lines) => {
                             self.ui_state.diag_feedback = Some((
@@ -1646,6 +2130,37 @@ impl Shell {
                                 Some((false, format!("导出诊断日志失败：{err}")));
                         }
                     }
+                }
+                SettingAction::RunSyntheticFnSelfTest {
+                    dispatch_to_pipeline,
+                } => {
+                    if dispatch_to_pipeline {
+                        self.stop_mic_monitor();
+                    }
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "diag",
+                        &format!("触发应用内合成 Fn 自测 dispatch_to_pipeline={dispatch_to_pipeline}"),
+                    );
+                    self.pipeline
+                        .run_synthetic_fn_self_test(dispatch_to_pipeline);
+                    self.ui_state.diag_feedback = Some((
+                        true,
+                        if dispatch_to_pipeline {
+                            "已合成 Fn FlagsChanged 并注入真实状态机通道（请观察上方自测结果与悬浮窗状态）。"
+                                .into()
+                        } else {
+                            "已发起合成 Fn 解码器与系统 CGEventTap 回环自测，结果将实时更新。".into()
+                        },
+                    ));
+                }
+                SettingAction::CopyDiagnosticSummary => {
+                    let summary = self.format_diagnostic_summary();
+                    ctx.copy_text(summary);
+                    self.ui_state.diag_feedback = Some((
+                        true,
+                        "已复制脱敏诊断摘要到剪贴板（不含任何录音或转写内容）。".into(),
+                    ));
                 }
                 SettingAction::SaveHookConfig => {
                     self.save_config();
@@ -1677,6 +2192,8 @@ impl Shell {
         let live_active = self.is_live_recording();
         let active_id = self.active_model_id.as_deref();
         let probe_verdict = self.snapshot.probe_verdict.as_ref();
+        let mic_health = self.current_mic_health();
+        let live_audio_level = self.snapshot.audio_level;
 
         let actions = settings::show(
             ctx,
@@ -1699,9 +2216,17 @@ impl Shell {
                 active_model_label: &self.active_model_label,
                 active_model_builtin: self.active_model_builtin,
                 hotkey_status_text: &self.hotkey_status_text,
+                hotkey_diagnostics: &self.snapshot.hotkey_diagnostics,
+                last_self_test: self.snapshot.last_self_test.as_ref(),
                 audio_status_text: &self.audio_status_text,
                 mic_permission: self.mic_permission,
+                input_monitoring_trusted: self.input_monitoring_trusted,
                 accessibility_permission: &self.accessibility_permission,
+                mic_health: &mic_health,
+                mic_monitor_snapshot: &self.mic_monitor_snapshot,
+                live_audio_level,
+                bundle_id: APP_BUNDLE_ID,
+                exe_path: &self.exe_path_display,
                 input_devices: &self.input_devices,
                 pending_queue_len: self.snapshot.pending_queue_len,
                 live_pipeline_active: live_active,
@@ -1740,6 +2265,7 @@ impl eframe::App for Shell {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_mic_monitor();
         // spec §9.2：退出时清理录音缓存
         let ccfg = self.config_store.get().cache.clone();
         let store = AudioCacheStore::from_config(&self.store_dirs, &ccfg);
@@ -1749,6 +2275,7 @@ impl eframe::App for Shell {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let settings_id = egui::ViewportId::from_hash_of("settings");
         let mut open = false;
+        let mut open_diagnostics = false;
         let mut should_autoload = false;
 
         let pending_events: Vec<Event> = self.events.try_iter().collect();
@@ -1758,6 +2285,10 @@ impl eframe::App for Shell {
                     ctx.send_viewport_cmd(ViewportCommand::Close)
                 }
                 Event::Menu(event) if event.id == "settings" => open = true,
+                Event::Menu(event) if event.id == "diagnostics" => {
+                    open = true;
+                    open_diagnostics = true;
+                }
                 Event::Menu(_) => {}
                 Event::Scanned(rows) => {
                     self.rows = rows;
@@ -1765,7 +2296,32 @@ impl eframe::App for Shell {
                     should_autoload = true;
                 }
                 Event::InputDevices(devices) => {
+                    self.devices_enumerated = true;
                     self.input_devices = devices;
+                }
+                Event::MicPermissionResolved(status) => {
+                    self.mic_permission = status;
+                    self.diag_logger.log(
+                        LogLevel::Info,
+                        "perm",
+                        &format!("麦克风授权回调结果：{status:?}"),
+                    );
+                    if self.launch.audio_file.is_none() {
+                        let mic_name = self
+                            .config_store
+                            .get()
+                            .listen
+                            .mic_device
+                            .clone()
+                            .unwrap_or_else(|| CpalMicSource::system_default().device_name());
+                        self.audio_status_text =
+                            format!("{mic_name} · 权限：{}", self.mic_permission.label());
+                    }
+                    if status == MicPermissionStatus::Authorized {
+                        self.last_mic_stream_error = None;
+                        self.spawn_input_device_enum(ctx);
+                    }
+                    self.update_tray_status();
                 }
                 Event::ModelLoaded {
                     id,
@@ -1924,6 +2480,27 @@ impl eframe::App for Shell {
                             }
                         }
                     }
+                    if snap.phase == PipelinePhase::Listening {
+                        self.stop_mic_monitor();
+                    }
+                    if snap.phase == PipelinePhase::Error
+                        && let Some(err) = &snap.error_message
+                        && (err.contains("麦克风") || err.contains("音频采集"))
+                    {
+                        self.last_mic_stream_error = Some(err.clone());
+                    }
+                    if snap.last_self_test != self.snapshot.last_self_test
+                        && let Some(st) = &snap.last_self_test
+                    {
+                        self.diag_logger.log(
+                            LogLevel::Info,
+                            "diag",
+                            &format!("合成 Fn 自测结果：{}", st.summary),
+                        );
+                        if self.launch.self_test {
+                            eprintln!("[LEXVOX-DIAG] self_test {}", st.summary);
+                        }
+                    }
                     if matches!(
                         snap.phase,
                         PipelinePhase::Done | PipelinePhase::Idle | PipelinePhase::Error
@@ -1933,12 +2510,96 @@ impl eframe::App for Shell {
                     self.demo_state = None;
                     self.voice_state = VoiceState::from(snap.phase);
                     self.snapshot = snap;
+                    self.update_tray_status();
                 }
             }
         }
 
         if should_autoload {
             self.maybe_autoload_model(ctx);
+        }
+
+        // 从系统设置切换回应用或权限缺失态每 2 秒自动复检，确保用户在系统设置刚授权后及时刷新并重连热键。
+        let root_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let focus_returned = root_focused && !self.was_any_focused;
+        self.was_any_focused = root_focused;
+        let has_perm_gap = self.floating_permission_warning().is_some();
+        if !self.launch.simulated_hotkey
+            && !self.launch.auto_trigger
+            && (focus_returned
+                || (has_perm_gap && self.last_perm_poll.elapsed() >= Duration::from_secs(2)))
+        {
+            self.last_perm_poll = Instant::now();
+            self.refresh_permissions_and_rebind(ctx, false);
+        }
+        if has_perm_gap && !self.launch.auto_trigger {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+
+        // 实时同步设置页测音电平表快照
+        if let Some(mon) = &self.mic_monitor {
+            self.mic_monitor_snapshot = mon.snapshot();
+            if !self.mic_monitor_snapshot.running
+                && let Some(err) = self.mic_monitor_snapshot.last_error.clone()
+            {
+                self.last_mic_stream_error = Some(err);
+                self.mic_monitor = None;
+            }
+        }
+
+        // 打包应用自测模式（--self-test / --mic-probe-ms）：用于本机实测留证
+        if self.launch.self_test
+            && !self.self_test_ran
+            && self.started_at.elapsed() >= Duration::from_millis(600)
+        {
+            self.self_test_ran = true;
+            eprintln!(
+                "[LEXVOX-DIAG] summary_start\n{}[LEXVOX-DIAG] summary_end",
+                self.format_diagnostic_summary()
+            );
+            self.pipeline.run_synthetic_fn_self_test(true);
+        }
+        if let Some(probe_ms) = self.launch.mic_probe_ms
+            && !self.mic_probe_done
+            && self.started_at.elapsed() >= Duration::from_millis(300)
+        {
+            self.mic_probe_done = true;
+            let chosen = self.config_store.get().listen.mic_device.clone();
+            match MicLevelMonitor::start(chosen) {
+                Ok(mut mon) => {
+                    thread::sleep(Duration::from_millis(probe_ms.clamp(100, 5000)));
+                    let snap = mon.snapshot();
+                    mon.stop();
+                    self.mic_monitor_snapshot = snap.clone();
+                    eprintln!(
+                        "[LEXVOX-DIAG] mic_probe ok=true device=\"{}\" frames={} non_zero={} rms={:.6} peak={:.6} dbfs={:.1}",
+                        snap.device_name,
+                        snap.frames_received,
+                        snap.non_zero_frames,
+                        snap.rms,
+                        snap.peak,
+                        snap.db_fs
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[LEXVOX-DIAG] mic_probe ok=false error=\"{err}\"");
+                }
+            }
+        }
+
+        if let Some(exit_ms) = self.launch.exit_after_ms
+            && self.started_at.elapsed() >= Duration::from_millis(exit_ms)
+        {
+            if self.launch.self_test {
+                eprintln!(
+                    "[LEXVOX-DIAG] final_phase={:?} final_error={:?} hotkey_diag={:?}",
+                    self.snapshot.phase,
+                    self.snapshot.error_message,
+                    self.snapshot.hotkey_diagnostics
+                );
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
 
         if let (Some(done_at), Some(exit_ms)) = (self.done_at, self.launch.exit_after_done_ms)
@@ -1955,6 +2616,7 @@ impl eframe::App for Shell {
         } else {
             None
         };
+        let perm_warning = self.floating_permission_warning();
 
         let floating_out = floating::show(
             ctx,
@@ -1965,6 +2627,7 @@ impl eframe::App for Shell {
                 snapshot: &self.snapshot,
                 live_audio_level,
                 display_mode: self.config_store.get().listen.floating_display_mode,
+                permission_warning: perm_warning.as_ref(),
             },
         );
         if floating_out.desired_size != self.current_floating_size {
@@ -1975,6 +2638,13 @@ impl eframe::App for Shell {
             )));
         }
         open |= floating_out.open_settings;
+        if floating_out.open_diagnostics {
+            open = true;
+            open_diagnostics = true;
+        }
+        if let Some(pane) = floating_out.open_system_settings {
+            let _ = platform::open_system_settings(pane);
+        }
         if floating_out.retry_injection {
             self.pipeline.retry_pending_injection();
         }
@@ -2008,7 +2678,11 @@ impl eframe::App for Shell {
         }
 
         if open {
+            if open_diagnostics {
+                self.tab = Tab::Advanced;
+            }
             self.settings_open = true;
+            platform::activate_app();
             ctx.send_viewport_cmd_to(settings_id, ViewportCommand::Focus);
         }
         if self.settings_open {
@@ -2018,7 +2692,16 @@ impl eframe::App for Shell {
                 .with_position([220.0, 90.0])
                 .with_inner_size(settings::SETTINGS_SIZE)
                 .with_min_inner_size(settings::SETTINGS_MIN_SIZE);
-            ctx.show_viewport_immediate(settings_id, viewport, |ctx, _| self.show_settings(ctx));
+            ctx.show_viewport_immediate(settings_id, viewport, |ctx, _| {
+                if ctx.input(|i| i.viewport().focused.unwrap_or(false)) && !self.was_any_focused {
+                    self.was_any_focused = true;
+                    if !self.launch.simulated_hotkey && !self.launch.auto_trigger {
+                        self.last_perm_poll = Instant::now();
+                        self.refresh_permissions_and_rebind(ctx, false);
+                    }
+                }
+                self.show_settings(ctx);
+            });
         }
     }
 }
@@ -2084,5 +2767,85 @@ mod tests {
         assert!(can_switch_model_in_phase(PipelinePhase::Listening, false).is_err());
         assert!(can_switch_model_in_phase(PipelinePhase::Processing, false).is_err());
         assert!(can_switch_model_in_phase(PipelinePhase::Idle, true).is_err());
+    }
+
+    #[test]
+    fn floating_permission_warning_prioritizes_mic_then_hotkey_tap_then_accessibility() {
+        let inactive_tap = HotkeyDiagnostics::default();
+        let active_tap = HotkeyDiagnostics {
+            tap_created: true,
+            tap_running: true,
+            tap_enabled: true,
+            permission_granted: true,
+            ..HotkeyDiagnostics::default()
+        };
+
+        // 1. 麦克风缺失最高优先
+        let w1 = compute_floating_permission_warning(
+            MicPermissionStatus::NotDetermined,
+            false,
+            false,
+            &inactive_tap,
+            false,
+        )
+        .expect("缺麦克风应告警");
+        assert_eq!(w1.target_pane, SystemSettingsPane::Microphone);
+
+        // 2. 麦克风已授权但热键 Tap 未建立 -> 优先引导输入监控
+        let w2 = compute_floating_permission_warning(
+            MicPermissionStatus::Authorized,
+            false,
+            false,
+            &inactive_tap,
+            false,
+        )
+        .expect("缺输入监控/Tap 应告警");
+        assert_eq!(w2.target_pane, SystemSettingsPane::InputMonitoring);
+
+        // 3. 麦克风与 Tap 均就绪，仅缺辅助功能（macOS） -> 引导辅助功能
+        let w3 = compute_floating_permission_warning(
+            MicPermissionStatus::Authorized,
+            true,
+            false,
+            &active_tap,
+            false,
+        );
+        if cfg!(windows) {
+            assert!(w3.is_none());
+        } else {
+            assert_eq!(
+                w3.expect("缺辅助功能应告警").target_pane,
+                SystemSettingsPane::Accessibility
+            );
+        }
+
+        // 4. 三项全齐 -> 无告警
+        assert!(
+            compute_floating_permission_warning(
+                MicPermissionStatus::Authorized,
+                true,
+                true,
+                &active_tap,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_settings_deep_links_match_verified_privacy_anchors() {
+        assert_eq!(
+            platform::system_settings_url(SystemSettingsPane::Microphone),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        );
+        assert_eq!(
+            platform::system_settings_url(SystemSettingsPane::Accessibility),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
+        assert_eq!(
+            platform::system_settings_url(SystemSettingsPane::InputMonitoring),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        );
     }
 }
