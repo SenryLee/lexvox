@@ -21,7 +21,7 @@ env:
 jobs:
   build-macos:
     name: macOS arm64 (DMG + ZIP)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
