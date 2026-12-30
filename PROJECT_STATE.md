@@ -4,12 +4,12 @@
 
 - 最后更新：2026-12-30
 - 应用版本：**`0.1.5`**（workspace 单一来源，见 `Cargo.toml` 与 `CHANGELOG.md`）
-- 当前阶段：**v0.1.4 授权态基线实测 + v0.1.5 全量抛光、常驻极致省电优化与最终打包已完成**。负责人已在 `0.1.3`/`0.1.4` 上打通三项权限与物理 Fn 全链路；本轮先在冻结 `0.1.4` 授权副本上完成 TextEdit 光标处真实 `CGEventPost` 流式直入读回与 60s 闲置基线采样，随后按负责人 2026-12-30 抛光单（P1–P6）、常驻省电专项与最新形态口径纠正完成 `0.1.5`：
+- 当前阶段：**v0.1.5 已正式公开发布至 GitHub（[`v0.1.5` Release](https://github.com/SenryLee/lexvox/releases/tag/v0.1.5)）**。已完成 Apache-2.0 许可核查落盘（`LICENSE` + `docs/THIRD_PARTY_NOTICES.md`）、中英双语说明文档（`README.md` / `README.en.md`）、GitHub Actions 双平台构建（`macos-latest` 与 `windows-latest` 在 Run `#52757945284` 均成功）以及 `main` 合并、打 tag `v0.1.5` 与 Release 资产上传（macOS DMG/ZIP + Windows 实验 ZIP）。前期冻结 `0.1.4` 授权态基线实测与 `0.1.5` 全量抛光优化口径不变：
   1. **形态变更（2026-12-30 负责人最新拍板，取代 `spec §7.2` 原两段式浮窗与原 P3 光标跟随）**：取消大预览浮窗与独立「已完成」窗口，并彻底取消光标跟随及一切 `AXObserver`/光标轮询；改为**仅在说话时段（聆听 / 处理中 / 完成气泡 1.2s / 出错）于屏幕下方居中避让 Dock（距底边 `96px`）显示 `44×44` 红白像素法槌机器人**，完成气泡约 `1.2s` 自动收起并整窗隐藏，空闲时画面零常驻图标；文本直接在目标输入框光标处最小差量流式生长，定稿后于本会话区间内原位完成法律纠错与口语整理。
   2. **常驻内存与耗电极致优化**：60 秒连续静置 CPU 增量从 `0.1.4` 的 `+2.11s`（均值 `3.4%`）压降至 **`+0.16s`（均值 `0.26%`，`-92.4%`）**，`IDLEW` 从 `8/s` 降至 **`0/s`**，`CSW` 降 `-94.4%`，`pmset` 零防休眠断言；热待机 60s `phys_footprint` **`119 MB`**（`RSS 71.3 MB`），聆听识别峰值 **`156–159 MB`**（远低于 `spec §13` `220 MB` 预算）；热机按键到聆听首帧 **`7.5–7.9 ms`**。
   3. **精度与 P6 保守型口语整理**：`beam=8` + `StreamingAgc` 使轻声 `-20dB` 整句 CER 由 `24.72%` 降至 **`19.21%`（`-5.51%`）**，60 句法律干净句误改率 **`0.00%`**；新增三档口语整理（关闭 / **轻度（推荐）** / 标准），轻度档填充词/口吃清除率 **`92.0%`** 且 40 句高风险法律干净句误改 **`0/40（0.00%）`**。
-  4. **门禁与产物**：全工作区 **95 项测试全绿**（+13 项，超 91 基线）、`clippy -D warnings` 与 `x86_64-pc-windows-msvc` 交叉检查零警告、「待推出」/光标轮询/电源断言检索零命中；产出最终不可变 `dist/LexVox-0.1.5-macos-arm64.dmg`（47 MB）与 `.zip`（46 MB，ad-hoc 签名，`CDHash=9591d931b3828928adc26abe36dff5519e073244`，完整保留 `0.1.3`/`0.1.4`）。详见 [v0.1.4 基线与 v0.1.5 抛光报告](docs/v5-hotfix-0.1.5-report.md)。
-- 仓库：远程 `lexvox`（GitHub 公开仓），当前分支 `feat/v0-scaffold`（仅本地提交，未 push），基于 `main` 的 `a0a5632`。
+  4. **门禁与公开发布产物**：全工作区 **95 项测试全绿**（超 91 基线 +4 项）、`clippy -D warnings` 与 `x86_64-pc-windows-msvc` 交叉检查零警告、「待推出」/光标轮询/电源断言检索零命中；GitHub Release `v0.1.5`（https://github.com/SenryLee/lexvox/releases/tag/v0.1.5 ）已上线 `LexVox-0.1.5-macos-arm64.dmg`（49.68 MB，`CDHash=9591d931...`）、`LexVox-0.1.5-macos-arm64.zip`（48.21 MB）与 `LexVox-0.1.5-windows-x64.zip`（47.89 MB，Windows 云端实验构建未经真机验证）。详见 [v0.1.5 发布报告](docs/v0.1.5-release-publish-report.md) 与 [v0.1.4 基线与 v0.1.5 抛光报告](docs/v5-hotfix-0.1.5-report.md)。
+- 仓库：https://github.com/SenryLee/lexvox（公开仓，`origin/main` 已推送并打 tag `v0.1.5`）。
 
 ## 1. 项目概览与 2026-12-30 形态演进口径
 
@@ -43,7 +43,7 @@
 | 物理 Fn 触发键全链路（第 13 项） | **已结案（负责人真机验证通过）** | 负责人于 `0.1.3` 真机验证三项授权与物理 Fn 触发闭环可用 |
 | **`v0.1.5` 新 CDHash 覆盖安装与三授权复核 + TextEdit/聊天框真人长句体感** | **待负责人一次性复核** | 因 ad-hoc 签名变更（`CDHash=9591d931...`），需按 `docs/v5-hotfix-0.1.5-report.md` §6 覆盖安装并重勾权限后抽测 |
 | **真实人声 10 句正式 CER 采样 & 密码框真机焦点拦截 & LaunchAgent 登录触发** | **待负责人一次性复核** | 真人稿已备妥于 `docs/human-cer-reading-script.md`；密码框拦截与 LaunchAgent 已过单测 |
-| **Windows 真机运行与安装（WASAPI / `WH_KEYBOARD_LL` / `SendInput` / UIPI）** | **代码就绪未真机验** | 仅通过 `x86_64-pc-windows-msvc` 交叉编译检查（零警告），**不声称 Windows 可用** |
+| **Windows 实验构建与真机验收（WASAPI / `WH_KEYBOARD_LL` / `SendInput` / UIPI）** | **CI 构建通过未真机验** | GitHub Actions `windows-latest`（Run `#52757945284`）已成功编出并打包 `LexVox-0.1.5-windows-x64.zip`（含 `lexvox-app.exe` 与校验内置中文包），但尚未在实体 Windows 设备运行验证，**标注为实验构建** |
 | Apple Developer ID 正式签名与公证 / 粤语与英语包真机热拔插 | **代码就绪未真机验** | 已产出 Developer ID 决策备忘（`$99/年` 根治升级重授权限与 Gatekeeper）；当前仅本地 ad-hoc 签名 |
 
 ## 3. 当前版本与产物

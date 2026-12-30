@@ -26,9 +26,14 @@
 - **常驻内存与耗电极致优化**：
   - `lexvox-core` 调度循环改为 `20ms → 100ms → 300ms → 1000ms` 自适应退避；`lexvox-hotkey` RunLoop 周期拉长至 `2.0s`；模型目录扫描改为阻塞事件驱动；删除光标跟随轮询与空闲 GPU 重绘；新增 `>30s` 帧间隔休眠唤醒安全收尾；内存审计缓存上限封顶 100 条；
   - 60 秒连续静置实测（vs 冻结 `0.1.4`）：CPU 时间增量 **`+2.11s → +0.16s`（`-92.4%`，均值 `0.26%`）**，`IDLEW` **`8/s → 0/s`**，`CSW` **`+27,007 → +1,510`（`-94.4%`）**，`pmset` 零防休眠断言；热待机 `phys_footprint` **`119 MB`**（`RSS 71.3 MB`），聆听峰值 **`156–159 MB`**（远低于 `spec §13` `220 MB` 预算）。
-- **测试与产物**：
+- **测试、公开发布与产物**：
   - 全工作区测试增至 **95 项全绿**（较 91 基线 +4 项），`clippy -D warnings` 与 `x86_64-pc-windows-msvc` 交叉检查零警告，UI 占位词/光标轮询/电源断言检索零命中；
-  - 产出 `dist/LexVox-0.1.5-macos-arm64.dmg`（47 MB）与 `.zip`（46 MB，ad-hoc 签名，`CDHash=9591d931...`，保留 `0.1.3`/`0.1.4`）；详见 `docs/v5-hotfix-0.1.5-report.md`。
+  - 新增根目录 `LICENSE`（Apache-2.0，与 TinyASR 引擎及模型协议对齐）、`docs/THIRD_PARTY_NOTICES.md`（完整归属 TinyASR、YODAS v3、Silero VAD、`SenryLee/chinese-legal-terms` CC BY 4.0 与全部直接 Rust 依赖）、中英双语 `README.md` / `README.en.md` 以及 `.github/workflows/release.yml`（macOS + Windows 双平台构建，Run `#52757945284` 双绿通过）；
+  - 正式发布 GitHub Release **`v0.1.5`**：https://github.com/SenryLee/lexvox/releases/tag/v0.1.5
+    - `LexVox-0.1.5-macos-arm64.dmg`（49.68 MB，`CDHash=9591d931...`，ad-hoc 签名可日常试用）
+    - `LexVox-0.1.5-macos-arm64.zip`（48.21 MB，与上同源）
+    - `LexVox-0.1.5-windows-x64.zip`（47.89 MB，GitHub Actions `windows-latest` 实验构建，未经实体 Windows 真机验证）
+  - 详见 `docs/v5-hotfix-0.1.5-report.md` 与 `docs/v0.1.5-release-publish-report.md`。
 
 ---
 
