@@ -1,0 +1,248 @@
+name: Release Build (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Optional run note for manual verification"
+        required: false
+        default: "manual-verification"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MODEL_HF_REV: 0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
+
+jobs:
+  build-macos:
+    name: macOS arm64 (DMG + ZIP)
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read workspace version
+        id: meta
+        shell: bash
+        run: |
+          VERSION="$(
+            awk '
+              /^\[workspace\.package\]/ { in_ws = 1; next }
+              /^\[/ { in_ws = 0 }
+              in_ws && /^version[[:space:]]*=/ {
+                gsub(/^version[[:space:]]*=[[:space:]]*"/, "", $0)
+                gsub(/".*$/, "", $0)
+                print $0
+                exit
+              }
+            ' Cargo.toml
+          )"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Workspace version: ${VERSION}"
+
+      - name: Download & SHA-256 verify locked TinyASR zh model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_DIR="${RUNNER_TEMP}/tinyasr-zh"
+          mkdir -p "${MODEL_DIR}"
+          BASE_URL="https://huggingface.co/TelegramMessenger/TinyASR/resolve/${MODEL_HF_REV}/models"
+          FILES=(
+            "zh.tzf.gz:37248428:533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59"
+            "silero_vad.onnx.gz:1936861:4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+            "tinylid.bin.gz:3877996:40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876"
+            "tinypar.tpar.gz:714826:cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50"
+          )
+          for spec in "${FILES[@]}"; do
+            IFS=':' read -r fname expected_size expected_sha <<< "$spec"
+            echo "Downloading ${fname}..."
+            curl -fsSL --retry 4 --retry-delay 3 -o "${MODEL_DIR}/${fname}" "${BASE_URL}/${fname}"
+            actual_size="$(stat -f '%z' "${MODEL_DIR}/${fname}")"
+            actual_sha="$(shasum -a 256 "${MODEL_DIR}/${fname}" | awk '{print $1}')"
+            if [[ "${actual_size}" != "${expected_size}" || "${actual_sha}" != "${expected_sha}" ]]; then
+              echo "error: verification failed for ${fname}: size=${actual_size} (expected ${expected_size}), sha=${actual_sha} (expected ${expected_sha})" >&2
+              exit 1
+            fi
+            echo "  [OK] ${fname} (${actual_size} bytes) sha256=${actual_sha}"
+          done
+
+      - name: Build & package macOS DMG/ZIP via scripts/package-macos.sh
+        shell: bash
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --model-dir "${RUNNER_TEMP}/tinyasr-zh"
+          shasum -a 256 "dist/LexVox-${{ steps.meta.outputs.version }}-macos-arm64.dmg" "dist/LexVox-${{ steps.meta.outputs.version }}-macos-arm64.zip"
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lexvox-macos-arm64
+          path: |
+            dist/LexVox-${{ steps.meta.outputs.version }}-macos-arm64.dmg
+            dist/LexVox-${{ steps.meta.outputs.version }}-macos-arm64.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x64 Experimental (ZIP)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read workspace version
+        id: meta
+        shell: pwsh
+        run: |
+          $content = Get-Content Cargo.toml -Raw
+          if ($content -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw "Failed to parse workspace version from Cargo.toml"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Workspace version: $version"
+
+      - name: Build release binary (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --release -p lexvox-app
+          if (-not (Test-Path "target\release\lexvox-app.exe")) {
+            throw "Expected target\release\lexvox-app.exe not found"
+          }
+          Get-Item "target\release\lexvox-app.exe" | Format-List Name, Length
+
+      - name: Download & SHA-256 verify locked TinyASR zh model
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $modelDir = Join-Path $env:RUNNER_TEMP "tinyasr-zh-win"
+          New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+          $baseUrl = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/$($env:MODEL_HF_REV)/models"
+          $files = @(
+            @{ Name = "zh.tzf.gz";          Size = 37248428; Sha = "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59" },
+            @{ Name = "silero_vad.onnx.gz"; Size = 1936861;  Sha = "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13" },
+            @{ Name = "tinylid.bin.gz";     Size = 3877996;  Sha = "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876" },
+            @{ Name = "tinypar.tpar.gz";    Size = 714826;   Sha = "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50" }
+          )
+          foreach ($f in $files) {
+            $dst = Join-Path $modelDir $f.Name
+            Write-Host "Downloading $($f.Name)..."
+            curl.exe -fsSL --retry 4 --retry-delay 3 -o $dst "$baseUrl/$($f.Name)"
+            $item = Get-Item $dst
+            $hash = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($item.Length -ne $f.Size -or $hash -ne $f.Sha) {
+              throw "Verification failed for $($f.Name): size=$($item.Length) (expected $($f.Size)), sha=$hash (expected $($f.Sha))"
+            }
+            Write-Host "  [OK] $($f.Name) ($($item.Length) bytes) sha256=$hash"
+          }
+
+      - name: Stage & package Windows x64 experimental ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ steps.meta.outputs.version }}"
+          $stageRoot = Join-Path $env:RUNNER_TEMP "lexvox-win-stage\LexVox"
+          $builtinDir = Join-Path $stageRoot "models\builtin"
+          $licensesDir = Join-Path $stageRoot "licenses"
+          New-Item -ItemType Directory -Force -Path $builtinDir, $licensesDir | Out-Null
+
+          Copy-Item "target\release\lexvox-app.exe" (Join-Path $stageRoot "lexvox-app.exe")
+          Copy-Item "LICENSE" (Join-Path $stageRoot "LICENSE")
+          Copy-Item "README.md" (Join-Path $stageRoot "README.md")
+          Copy-Item "README.en.md" (Join-Path $stageRoot "README.en.md")
+          Copy-Item "docs\THIRD_PARTY_NOTICES.md" (Join-Path $licensesDir "THIRD_PARTY_NOTICES.md")
+          Copy-Item "assets\lexicon\LICENSE" (Join-Path $licensesDir "chinese-legal-terms-LICENSE.txt")
+          Copy-Item "assets\lexicon\NOTICE" (Join-Path $licensesDir "chinese-legal-terms-NOTICE.txt")
+
+          $modelDir = Join-Path $env:RUNNER_TEMP "tinyasr-zh-win"
+          Copy-Item (Join-Path $modelDir "*") $builtinDir
+
+          $manifest = @"
+          {
+            "id": "tinyasr-zh",
+            "display_name": "普通话模型（简/繁）",
+            "engine": "tinyasr",
+            "engine_version_range": ">=10.0 <11.0",
+            "languages": ["zh-Hans", "zh-Hant"],
+            "default_lang": "zh-Hans",
+            "files": [
+              { "path": "zh.tzf.gz", "sha256": "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59", "size_bytes": 37248428 },
+              { "path": "silero_vad.onnx.gz", "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13", "size_bytes": 1936861 },
+              { "path": "tinylid.bin.gz", "sha256": "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876", "size_bytes": 3877996 },
+              { "path": "tinypar.tpar.gz", "sha256": "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50", "size_bytes": 714826 }
+            ],
+            "license": {
+              "name": "Apache-2.0",
+              "author": "TelegramMessenger / dkaraush (YODAS v3 CC BY 3.0; Silero VAD MIT)",
+              "source_url": "https://huggingface.co/TelegramMessenger/TinyASR"
+            },
+            "source": {
+              "url": "https://huggingface.co/TelegramMessenger/TinyASR",
+              "revision": "$($env:MODEL_HF_REV)"
+            }
+          }
+          "@
+          [System.IO.File]::WriteAllText((Join-Path $builtinDir "manifest.json"), $manifest, [System.Text.UTF8Encoding]::new($false))
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zipPath = "dist\LexVox-$version-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Format-List Name, Length
+          Get-FileHash $zipPath -Algorithm SHA256 | Format-List Algorithm, Hash
+
+      - name: Upload Windows experimental artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lexvox-windows-x64
+          path: dist/LexVox-${{ steps.meta.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  attach-release-assets:
+    name: Attach Missing Assets to GitHub Release (on tag)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Upload any missing assets to tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets/
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} does not exist yet; skipping auto-attach (create release via gh release create)."
+            exit 0
+          fi
+          EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets -q '.assets[].name')"
+          for f in release-assets/*; do
+            name="$(basename "$f")"
+            if echo "${EXISTING}" | grep -Fxq "${name}"; then
+              echo "Asset ${name} already attached to ${TAG}; keeping existing file."
+            else
+              echo "Uploading missing asset ${name} to ${TAG}..."
+              gh release upload "${TAG}" "$f" --repo "${GITHUB_REPOSITORY}"
+            fi
+          done

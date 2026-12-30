@@ -1,0 +1,21 @@
+[package]
+name = "lexvox-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+lexvox-asr = { path = "../lexvox-asr" }
+lexvox-audio = { path = "../lexvox-audio" }
+lexvox-core = { path = "../lexvox-core" }
+lexvox-hotkey = { path = "../lexvox-hotkey" }
+lexvox-inject = { path = "../lexvox-inject" }
+lexvox-lexicon = { path = "../lexvox-lexicon" }
+lexvox-models = { path = "../lexvox-models" }
+lexvox-store = { path = "../lexvox-store" }
+png = "0.17"
+tray-icon = { version = "0.21", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+memmap2 = "0.9"
