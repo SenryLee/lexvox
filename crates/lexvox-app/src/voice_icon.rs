@@ -247,6 +247,7 @@ pub fn paint_voice_icon_with_level(
 }
 
 /// 悬浮窗聆听态横向声波条动画（支持实时平滑电平调制，静音收为短柱）。
+#[allow(dead_code)]
 pub fn paint_wave_strip_with_level(
     painter: &egui::Painter,
     rect: Rect,

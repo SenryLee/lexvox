@@ -1,5 +1,7 @@
 use crate::queue::PendingCommitQueue;
-use lexvox_inject::{InjectionConfig, InjectionMode, TextInjector};
+use lexvox_inject::{
+    InjectError, InjectionConfig, InjectionMode, SessionSpanTracker, TargetAppInfo, TextInjector,
+};
 use lexvox_store::{AuditHistoryStore, AuditRecord, now_unix_ms};
 use std::{
     io::{Read, Write},
@@ -17,8 +19,11 @@ pub struct DrainSummary {
     pub remaining: usize,
 }
 
-/// 串行上屏调度器：严格按 FIFO 消费 [`PendingCommitQueue`]，落地审计四文本，
-/// 失败时保留队头条目并暴露明确错误以便重试，绝不回改已上屏文本（spec §7.2 / §7.5 / §11）。
+/// 串行上屏调度器（支持 2026-12-30 流式直入输入框 + 区间内安全差量修订，同时保留队列重试与四文本审计）：
+/// - `Keystroke` 模式下：partial 文本实时流式差量写入当前聚焦输入框，定稿纠错在「本会话已插入区间」内原位替换，
+///   严禁删除区间外任何字符；一旦检测到切换应用、移动光标、进入密码框或手动键入，立即安全收尾停止注入；
+/// - `ClipboardPaste` 模式下：不在 partial 阶段伪装流式，定稿后经剪贴板保存/粘贴/恢复路径整句送入；
+/// - 失败时保留队头（若未曾流式插入）或保留既有屏幕文本不强改，并暴露清晰错误原因。
 pub struct InjectionDispatcher {
     injector: Arc<dyn TextInjector>,
     injection_cfg: InjectionConfig,
@@ -32,6 +37,12 @@ pub struct InjectionDispatcher {
     injected_count: usize,
     last_injected_text: String,
     last_error: Option<String>,
+    /// 本次听写会话的区间追踪器（仅在听写期间激活）。
+    active_span: Option<SessionSpanTracker>,
+    /// 最近一次开始聆听时捕获的目标应用与编辑区快照（供设置页诊断展示）。
+    last_captured_target: Option<TargetAppInfo>,
+    /// 中途切窗 / 移动光标 / 手动编辑导致安全停手时的说明。
+    last_guard_notice: Option<String>,
 }
 
 impl InjectionDispatcher {
@@ -54,6 +65,9 @@ impl InjectionDispatcher {
             injected_count: 0,
             last_injected_text: String::new(),
             last_error: None,
+            active_span: None,
+            last_captured_target: None,
+            last_guard_notice: None,
         }
     }
 
@@ -96,6 +110,11 @@ impl InjectionDispatcher {
         }
     }
 
+    pub fn clear_last_error(&mut self) {
+        self.last_error = None;
+        self.last_guard_notice = None;
+    }
+
     pub fn injection_config(&self) -> &InjectionConfig {
         &self.injection_cfg
     }
@@ -116,6 +135,35 @@ impl InjectionDispatcher {
         self.last_error.as_deref()
     }
 
+    pub fn last_guard_notice(&self) -> Option<&str> {
+        self.last_guard_notice.as_deref()
+    }
+
+    pub fn last_captured_target(&self) -> Option<&TargetAppInfo> {
+        self.last_captured_target.as_ref()
+    }
+
+    pub fn captured_target_summary(&self) -> String {
+        self.last_captured_target
+            .as_ref()
+            .map(TargetAppInfo::short_summary)
+            .unwrap_or_else(|| "尚未捕获目标窗口".to_owned())
+    }
+
+    pub fn streaming_inserted_text(&self) -> &str {
+        self.active_span
+            .as_ref()
+            .map(SessionSpanTracker::inserted_text)
+            .unwrap_or("")
+    }
+
+    pub fn streaming_revision_count(&self) -> u64 {
+        self.active_span
+            .as_ref()
+            .map(SessionSpanTracker::revision_count)
+            .unwrap_or(0)
+    }
+
     pub fn audit_records(&self) -> &[AuditRecord] {
         &self.audit_records
     }
@@ -124,11 +172,242 @@ impl InjectionDispatcher {
         self.audit_records.last()
     }
 
-    /// 尝试按 FIFO 顺序将队列中的所有已定稿（且已纠错润色）文本送入目标应用。
+    /// 开始一次新的听写会话：捕获当前前台进程、聚焦编辑区与光标偏移。
     ///
-    /// - 成功：弹出队头、记录四文本审计（`injected_text == after_polish`），已上屏文本永不回改；
-    /// - 失败：队头保留在队列中（记录重试次数与失败原因），立即停止本次排空以保 FIFO 顺序，
-    ///   并写入失败审计记录（`injected_text = ""`），等待后续调用本方法重试。
+    /// 若捕获到密码框或终端（在直键入流式模式下），立即返回清晰错误避免盲录丢失。
+    pub fn begin_streaming_session(&mut self) -> Result<Option<TargetAppInfo>, String> {
+        let target = self.injector.capture_target();
+        self.last_captured_target = target.clone();
+        self.last_guard_notice = None;
+        self.last_error = None;
+
+        if let Some(t) = &target {
+            if t.is_secure_field {
+                let err = InjectError::SecureInputActive {
+                    guidance: "当前焦点位于密码框或系统安全输入区，已拒绝注入；请切到普通输入框后说话。"
+                        .to_owned(),
+                }
+                .to_string();
+                self.last_error = Some(err.clone());
+                self.active_span = None;
+                return Err(err);
+            }
+            if t.is_terminal && self.injection_cfg.mode == InjectionMode::Keystroke {
+                let err = InjectError::TerminalTargetUnsupported {
+                    app_name: if t.app_name.is_empty() {
+                        t.bundle_id.clone()
+                    } else {
+                        t.app_name.clone()
+                    },
+                    guidance: "终端窗口不支持安全区间退格修订；请切至普通输入框，或在设置 → 输入与上屏切换为「剪贴板粘贴」模式。"
+                        .to_owned(),
+                }
+                .to_string();
+                self.last_error = Some(err.clone());
+                self.active_span = None;
+                return Err(err);
+            }
+        }
+
+        self.active_span = Some(SessionSpanTracker::start_session(target.clone()));
+        Ok(target)
+    }
+
+    /// 流式同步当前 partial 文本到目标输入框光标处（仅在 `Keystroke` 模式执行，严守区间不变量）。
+    pub fn sync_streaming_partial(&mut self, partial_text: &str) -> Result<bool, String> {
+        if self.injection_cfg.mode != InjectionMode::Keystroke {
+            return Ok(false);
+        }
+        let Some(tracker) = self.active_span.as_mut() else {
+            return Ok(false);
+        };
+        if tracker.is_aborted() {
+            return Ok(false);
+        }
+
+        let live = self.injector.capture_target();
+        if let Err(reason) = tracker.verify_live_target(live.as_ref()) {
+            self.last_guard_notice = Some(reason);
+            return Ok(false);
+        }
+
+        let diff = tracker.plan_update(partial_text);
+        if diff.is_noop() {
+            return Ok(false);
+        }
+
+        match self.injector.apply_streaming_diff(
+            diff.delete_chars,
+            &diff.insert_text,
+            &self.injection_cfg,
+        ) {
+            Ok(_) => {
+                let live_after = self.injector.capture_target();
+                tracker.record_applied(partial_text, live_after.as_ref());
+                self.last_error = None;
+                Ok(true)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Esc 取消聆听时，若仍在同一目标且光标未动，仅安全撤回本句尚未定稿的流式区间，绝不碰已锁定句与前后文。
+    pub fn cancel_streaming_open_span(&mut self) {
+        if self.injection_cfg.mode != InjectionMode::Keystroke {
+            self.active_span = None;
+            return;
+        }
+        if let Some(mut tracker) = self.active_span.take() {
+            let delete_chars = tracker.inserted_char_count();
+            if delete_chars > 0 && !tracker.is_aborted() {
+                let live = self.injector.capture_target();
+                if tracker.verify_live_target(live.as_ref()).is_ok() {
+                    let _ = self
+                        .injector
+                        .apply_streaming_diff(delete_chars, "", &self.injection_cfg);
+                }
+            }
+        }
+    }
+
+    pub fn end_streaming_session(&mut self) {
+        self.active_span = None;
+    }
+
+    /// 消费已定稿队列：
+    /// - 若本会话处于 `Keystroke` 流式模式，对每条定稿执行「已插入区间内原位差量替换」完成法律纠错与条号还原，
+    ///   并推进区间锚点锁定本句；若中途已触发切窗/移光标守卫，保留屏幕上既有文本不再强改，绝不串扰新窗口；
+    /// - 否则（剪贴板粘贴模式或手动重试）退回标准 `drain_queue`。
+    pub fn finalize_streaming_commits(&mut self, queue: &mut PendingCommitQueue) -> DrainSummary {
+        if self.active_span.is_none() || self.injection_cfg.mode != InjectionMode::Keystroke {
+            return self.drain_queue(queue);
+        }
+
+        let mut summary = DrainSummary::default();
+        while let Some(front) = queue.peek_next_mut() {
+            let mut final_text = front.after_polish.clone();
+            if self.hook_enabled
+                && !self.hook_path.trim().is_empty()
+                && let Ok(rewritten) = run_transcription_hook(
+                    self.hook_path.trim(),
+                    &final_text,
+                    Duration::from_secs(3),
+                )
+            {
+                final_text = rewritten;
+            }
+
+            let Some(tracker) = self.active_span.as_mut() else {
+                break;
+            };
+
+            let live = self.injector.capture_target();
+            if let Err(reason) = tracker.verify_live_target(live.as_ref()) {
+                // 中途切换窗口/移动光标/手工键入：安全收尾，保留既有已输入文本，绝不碰当前新焦点！
+                let partial_already_in_box = tracker.inserted_text().to_owned();
+                self.last_guard_notice = Some(reason.clone());
+                let item = queue.pop_next().expect("刚 peek 到的队头必然存在");
+                let record = AuditRecord {
+                    id: 0,
+                    timestamp_ms: now_unix_ms(),
+                    lang: self.lang.clone(),
+                    raw_commit: item.raw_commit,
+                    after_correction: item.after_correction,
+                    after_polish: item.after_polish,
+                    injected_text: partial_already_in_box,
+                    edits: item.edits,
+                    injection_mode: "streaming_keystroke_guarded".to_owned(),
+                    injection_succeeded: false,
+                    injection_error: Some(reason.clone()),
+                    lexicon_version: self.lexicon_version.clone(),
+                };
+                self.record_audit(record);
+                break;
+            }
+
+            let diff = tracker.plan_update(&final_text);
+            let apply_res = if diff.is_noop() {
+                Ok(())
+            } else {
+                self.injector
+                    .apply_streaming_diff(diff.delete_chars, &diff.insert_text, &self.injection_cfg)
+                    .map(|_| ())
+            };
+
+            match apply_res {
+                Ok(()) => {
+                    let live_after = self.injector.capture_target();
+                    tracker.record_applied(&final_text, live_after.as_ref());
+                    tracker.seal_current_span(live_after.as_ref());
+
+                    let item = queue.pop_next().expect("刚 peek 到的队头必然存在");
+                    let record = AuditRecord {
+                        id: 0,
+                        timestamp_ms: now_unix_ms(),
+                        lang: self.lang.clone(),
+                        raw_commit: item.raw_commit,
+                        after_correction: item.after_correction,
+                        after_polish: item.after_polish,
+                        injected_text: final_text.clone(),
+                        edits: item.edits,
+                        injection_mode: "streaming_keystroke".to_owned(),
+                        injection_succeeded: true,
+                        injection_error: None,
+                        lexicon_version: self.lexicon_version.clone(),
+                    };
+                    self.record_audit(record);
+                    self.last_injected_text = final_text;
+                    self.injected_count += 1;
+                    self.last_error = None;
+                    summary.injected += 1;
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let had_partial = tracker.inserted_char_count() > 0;
+                    let partial_inserted = if had_partial {
+                        let s = tracker.inserted_text().to_owned();
+                        tracker.seal_current_span(None);
+                        s
+                    } else {
+                        String::new()
+                    };
+                    front.attempts += 1;
+                    front.last_error = Some(err_msg.clone());
+                    let record = AuditRecord {
+                        id: 0,
+                        timestamp_ms: now_unix_ms(),
+                        lang: self.lang.clone(),
+                        raw_commit: front.raw_commit.clone(),
+                        after_correction: front.after_correction.clone(),
+                        after_polish: front.after_polish.clone(),
+                        injected_text: partial_inserted,
+                        edits: front.edits.clone(),
+                        injection_mode: "streaming_keystroke".to_owned(),
+                        injection_succeeded: false,
+                        injection_error: Some(err_msg.clone()),
+                        lexicon_version: self.lexicon_version.clone(),
+                    };
+                    self.record_audit(record);
+                    self.last_error = Some(err_msg.clone());
+                    summary.failed_error = Some(err_msg);
+                    // 若此前已插入部分原文而最终替换失败，保留既有原文不强改，避免重复插入整句
+                    if had_partial {
+                        let _ = queue.pop_next();
+                    }
+                    break;
+                }
+            }
+        }
+
+        summary.remaining = queue.len();
+        summary
+    }
+
+    /// 尝试按 FIFO 顺序将队列中的所有已定稿（且已纠错润色）文本送入目标应用（剪贴板粘贴模式 / 手动重试 / 兼容测试）。
     pub fn drain_queue(&mut self, queue: &mut PendingCommitQueue) -> DrainSummary {
         let mut summary = DrainSummary::default();
         let mode_label = match self.injection_cfg.mode {

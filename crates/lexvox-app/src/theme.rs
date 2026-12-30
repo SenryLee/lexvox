@@ -75,7 +75,6 @@ pub const FAMILY_SEMIBOLD: &str = "semibold";
 pub const RADIUS_CARD: u8 = 13;
 pub const RADIUS_CONTROL: u8 = 8;
 pub const RADIUS_TAG: u8 = 6;
-pub const RADIUS_FLOATING: u8 = 22;
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 
 pub fn font_regular(size: f32) -> FontId {

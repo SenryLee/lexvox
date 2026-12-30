@@ -28,19 +28,21 @@ use lexvox_hotkey::{
     platform_input_monitoring_trusted, request_input_monitoring_permission,
 };
 use lexvox_inject::{
-    InjectionMode, PermissionStatus, PlatformInjector, TextInjector,
-    request_accessibility_permission,
+    CaretRect, InjectionMode, PermissionStatus, PlatformInjector, TextInjector,
+    query_frontmost_target, request_accessibility_permission,
 };
 use lexvox_lexicon::{LEXICON_SOURCE_COMMIT, LegalLexicon, LexiconStats, PostProcessor};
 use lexvox_models::{ModelDirs, ModelSlot, Package, Row, Scanner, Status};
 use lexvox_store::{
     ActivationModeSetting, AppConfig, AudioCacheStore, AuditHistoryStore, AuditRecord,
     BlacklistStore, CacheEntry, CacheUsage, ConfigStore, DiagnosticLogger, LogLevel, StoreDirs,
-    UserLexiconStore, format_bytes, redact_user_paths, resolve_cache_dir, validate_writable_dir,
+    UserLexiconStore, format_bytes, now_unix_ms, redact_user_paths, resolve_cache_dir,
+    validate_writable_dir,
 };
 use platform::{FilePickKind, SystemSettingsPane};
 use settings::{SettingAction, SettingsModel, SettingsUiState, Tab, from_hotkey_key, to_hotkey_key};
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     fs, io,
@@ -635,7 +637,11 @@ enum Event {
         builtin: bool,
         load_ms: u64,
     },
-    ModelLoadFailed(String),
+    ModelLoadFailed {
+        id: String,
+        builtin: bool,
+        detail: String,
+    },
     Pipeline(Box<PipelineSnapshot>),
     PathPicked {
         target: PickTarget,
@@ -678,6 +684,15 @@ struct Shell {
     active_model_id: Option<String>,
     active_model_label: String,
     active_model_builtin: Option<bool>,
+    failed_autoload_keys: HashSet<(String, bool)>,
+    model_error_detail: Option<String>,
+    dismissed_errors: Vec<String>,
+    warning_dismissed: bool,
+    floating_window_configured: bool,
+    last_caret_poll: Instant,
+    last_caret_rect: Option<CaretRect>,
+    last_floating_pos: Option<[f32; 2]>,
+    done_auto_collapse_at: Option<Instant>,
     hotkey_status_text: String,
     audio_status_text: String,
     mic_permission: MicPermissionStatus,
@@ -971,6 +986,8 @@ impl Shell {
             services,
             move |snap| pipe_notify(Event::Pipeline(Box::new(snap))),
         )?;
+        // 冷启动即声明模型扫描/加载中，防止用户在头 1 秒按下触发键误报「请放置模型包」
+        pipeline.set_model_loading_status(true, None);
 
         // 模型目录后台轮询线程（spec §4.5.2）
         let mut scanner = Scanner::new(dirs.clone());
@@ -1040,6 +1057,15 @@ impl Shell {
             active_model_id: None,
             active_model_label: String::new(),
             active_model_builtin: None,
+            failed_autoload_keys: HashSet::new(),
+            model_error_detail: None,
+            dismissed_errors: Vec::new(),
+            warning_dismissed: false,
+            floating_window_configured: false,
+            last_caret_poll: Instant::now() - Duration::from_secs(1),
+            last_caret_rect: None,
+            last_floating_pos: None,
+            done_auto_collapse_at: None,
             hotkey_status_text,
             audio_status_text,
             mic_permission,
@@ -1227,7 +1253,7 @@ impl Shell {
             .map(|s| s.short_summary())
             .unwrap_or_else(|| "none".to_owned());
         let raw = format!(
-            "App: LexVox v{}\nBundleId: {}\nCDHash: {}\nExecutable: {}\nMultiCopyWarning: {}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nPermissions: mic={} | input_monitoring={} | accessibility={}\nHotkeyTap: {} (placement={} mask={} add_mode={} run_mode={} created={} running={} enabled={} perm={} ticks={} disabled_timeout={} disabled_input={} reenable_ok={} reenable_fail={})\nHotkeyError: {}\nRawEventCounts: flags_changed={} key_down={} key_up={} fn_events={} fallback_events={} dropped_log={}\nLastRawEvent: {}\nLastKeyEvent: unix_ms={:?} | {}\nLastStateMachineTransition: {}\nRawEventLogPath: {}\nTrigger: primary={} | fallback={} | mode={:?} | hold_ms={} | fn_lock_inverted={}\nMicHealth: {} ({})\nMicLevel: {:.1} dBFS (rms={:.4} peak={:.4} frames={} non_zero={})\nSelfTest: {}\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
+            "App: LexVox v{}\nBundleId: {}\nCDHash: {}\nExecutable: {}\nMultiCopyWarning: {}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nModelErrorDetail: {}\nPermissions: mic={} | input_monitoring={} | accessibility={}\nHotkeyTap: {} (placement={} mask={} add_mode={} run_mode={} created={} running={} enabled={} perm={} ticks={} disabled_timeout={} disabled_input={} reenable_ok={} reenable_fail={})\nHotkeyError: {}\nRawEventCounts: flags_changed={} key_down={} key_up={} fn_events={} fallback_events={} dropped_log={}\nLastRawEvent: {}\nLastKeyEvent: unix_ms={:?} | {}\nLastStateMachineTransition: {}\nCapturedTarget: {} (revisions={})\nStreamGuardNotice: {}\nDismissedErrorsCount: {}\nRawEventLogPath: {}\nTrigger: primary={} | fallback={} | mode={:?} | hold_ms={} | fn_lock_inverted={}\nMicHealth: {} ({})\nMicLevel: {:.1} dBFS (rms={:.4} peak={:.4} frames={} non_zero={})\nSelfTest: {}\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
             env!("CARGO_PKG_VERSION"),
             APP_BUNDLE_ID,
             self.app_cdhash,
@@ -1237,6 +1263,7 @@ impl Shell {
             TINYASR_LOCKED_REV,
             self.active_model_label,
             self.active_model_id.as_deref().unwrap_or("none"),
+            self.model_error_detail.as_deref().unwrap_or("none"),
             self.mic_permission.label(),
             self.input_monitoring_trusted,
             self.accessibility_permission.is_granted(),
@@ -1265,6 +1292,10 @@ impl Shell {
             hd.last_event_unix_ms,
             hd.last_event_summary,
             self.snapshot.last_sm_transition,
+            self.snapshot.captured_target_summary,
+            self.snapshot.streaming_revision_count,
+            self.snapshot.stream_guard_notice.as_deref().unwrap_or("none"),
+            self.dismissed_errors.len(),
             hd.event_log_path.as_deref().unwrap_or("disabled"),
             self.config_store.get().listen.primary_key.label(),
             self.config_store.get().listen.fallback_key.label(),
@@ -1346,7 +1377,7 @@ impl Shell {
             });
     }
 
-    /// 经 V0 `ModelSlot::switch` 发起校验→加载→1 秒静音冒烟→原子切换→释放旧模型（失败回滚，录音中禁止）。
+    /// 经 V0 `ModelSlot::switch_detailed` 发起校验→加载→1 秒静音冒烟→原子切换→释放旧模型（失败回滚并保留真实原因）。
     fn request_model_switch(
         &mut self,
         ctx: &egui::Context,
@@ -1363,6 +1394,8 @@ impl Shell {
 
         self.model_loading = true;
         self.message.clear();
+        self.pipeline
+            .set_model_loading_status(true, self.model_error_detail.clone());
         let threads = effective_threads(self.config_store.get().engine.threads);
         let auto_paragraph = self.config_store.get().models.auto_paragraph;
         let id = pkg.id.clone();
@@ -1377,10 +1410,10 @@ impl Shell {
             &format!("发起模型切换 id={id} builtin={builtin} threads={threads} para={auto_paragraph}"),
         );
 
-        match self.model_slot.switch(
+        match self.model_slot.switch_detailed(
             &pkg,
             move |p| {
-                let mut files = ModelFiles::from_paths(&p.files).ok()?;
+                let mut files = ModelFiles::from_paths(&p.files).map_err(|e| e.to_string())?;
                 if !auto_paragraph {
                     files.para = None;
                 }
@@ -1391,17 +1424,17 @@ impl Shell {
                             threads: Some(threads),
                         },
                     )
-                    .ok()?;
+                    .map_err(|e| e.to_string())?;
                 let arc: Arc<dyn AsrModel> = Arc::from(loaded);
-                Some(arc)
+                Ok(arc)
             },
             |model, lang, silence| {
-                let Ok(mut session) = model.create_session(lang, Default::default()) else {
-                    return false;
-                };
+                let mut session = model
+                    .create_session(lang, Default::default())
+                    .map_err(|e| format!("创建语种 {lang} 会话失败：{e}"))?;
                 let _ = session.push(silence);
                 let _ = session.finish();
-                true
+                Ok(())
             },
         ) {
             Ok(handle) => {
@@ -1415,15 +1448,22 @@ impl Shell {
                                 builtin,
                                 load_ms: load_started.elapsed().as_millis() as u64,
                             },
-                            Ok(Err(reason)) => {
-                                let (code, msg) = reason.description();
-                                Event::ModelLoadFailed(format!(
-                                    "切换失败并已回滚保留原模型（{code}）：{msg}"
-                                ))
+                            Ok(Err((reason, detail))) => {
+                                let (code, _msg) = reason.description();
+                                Event::ModelLoadFailed {
+                                    id,
+                                    builtin,
+                                    detail: format!(
+                                        "模型 {label}（{}）切换失败（{code}）：{detail}",
+                                        if builtin { "内置" } else { "用户目录" }
+                                    ),
+                                }
                             }
-                            Err(_) => {
-                                Event::ModelLoadFailed("模型加载线程异常退出，已保留原模型。".into())
-                            }
+                            Err(_) => Event::ModelLoadFailed {
+                                id,
+                                builtin,
+                                detail: format!("模型 {label} 加载线程异常退出，已保留原模型。"),
+                            },
                         };
                         let _ = tx.send(ev);
                         ctx_bg.request_repaint_of(egui::ViewportId::ROOT);
@@ -1431,11 +1471,14 @@ impl Shell {
                     .ok();
                 Ok(())
             }
-            Err(reason) => {
+            Err((reason, detail)) => {
                 self.model_loading = false;
-                let (code, msg) = reason.description();
-                let err = format!("无法启动模型加载（{code}）：{msg}");
+                let (code, _msg) = reason.description();
+                let err = format!("无法启动模型加载（{code}）：{detail}");
                 self.message = err.clone();
+                self.model_error_detail = Some(err.clone());
+                self.pipeline
+                    .set_model_loading_status(false, Some(err.clone()));
                 Err(err)
             }
         }
@@ -1462,19 +1505,56 @@ impl Shell {
         }
     }
 
+    fn summarize_rejected_models(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for row in &self.rows {
+            if let Status::Rejected(reason) = &row.status {
+                let (code, msg) = reason.description();
+                let src = if row.builtin { "内置模型" } else { "用户模型" };
+                let detail = row.detail.as_deref().unwrap_or(msg);
+                parts.push(format!("{src}({code}): {detail}"));
+            }
+        }
+        if !parts.is_empty() {
+            Some(parts.join("；"))
+        } else if !self.dirs.builtin.exists() {
+            Some(format!(
+                "内置模型目录缺失：{}（安装包不完整，请重新覆盖安装 LexVox.app）",
+                redact_user_paths(&self.dirs.builtin.display().to_string())
+            ))
+        } else {
+            None
+        }
+    }
+
     fn maybe_autoload_model(&mut self, ctx: &egui::Context) {
         if self.model_loading || self.model_slot.current().is_some() {
             return;
         }
         let wanted_id = self.config_store.get().models.active_model_id.clone();
         let wanted_builtin = self.config_store.get().models.active_model_builtin;
+        let failed = &self.failed_autoload_keys;
 
         let chosen: Option<(Package, bool)> = wanted_id
             .as_deref()
             .and_then(|id| {
                 self.rows.iter().find_map(|row| match &row.status {
                     Status::Ready(pkg)
-                        if pkg.id == id && wanted_builtin.is_none_or(|b| b == row.builtin) =>
+                        if pkg.id == id
+                            && wanted_builtin.is_none_or(|b| b == row.builtin)
+                            && !failed.contains(&(pkg.id.clone(), row.builtin)) =>
+                    {
+                        Some((pkg.clone(), row.builtin))
+                    }
+                    _ => None,
+                })
+            })
+            // 优先回退内置或同 ID 的 tinyasr-zh（用户包加载失败时自动回退内置，不死循环）
+            .or_else(|| {
+                self.rows.iter().find_map(|row| match &row.status {
+                    Status::Ready(pkg)
+                        if pkg.id == "tinyasr-zh"
+                            && !failed.contains(&(pkg.id.clone(), row.builtin)) =>
                     {
                         Some((pkg.clone(), row.builtin))
                     }
@@ -1483,25 +1563,26 @@ impl Shell {
             })
             .or_else(|| {
                 self.rows.iter().find_map(|row| match &row.status {
-                    Status::Ready(pkg) if pkg.id == "tinyasr-zh" => {
+                    Status::Ready(pkg) if !failed.contains(&(pkg.id.clone(), row.builtin)) => {
                         Some((pkg.clone(), row.builtin))
                     }
-                    _ => None,
-                })
-            })
-            .or_else(|| {
-                self.rows.iter().find_map(|row| match &row.status {
-                    Status::Ready(pkg) => Some((pkg.clone(), row.builtin)),
                     _ => None,
                 })
             });
 
         let Some((pkg, builtin)) = chosen else {
             let still_waiting = self.rows.iter().any(|r| r.status == Status::Waiting);
-            if !self.scanning && !still_waiting && self.launch.auto_trigger && !self.auto_triggered
-            {
-                self.auto_triggered = true;
-                self.pipeline.simulator().tap();
+            if !self.scanning && !still_waiting {
+                let real_detail = self
+                    .model_error_detail
+                    .clone()
+                    .or_else(|| self.summarize_rejected_models());
+                self.model_error_detail = real_detail.clone();
+                self.pipeline.set_model_loading_status(false, real_detail);
+                if self.launch.auto_trigger && !self.auto_triggered {
+                    self.auto_triggered = true;
+                    self.pipeline.simulator().tap();
+                }
             }
             return;
         };
@@ -1800,7 +1881,10 @@ impl Shell {
                         .unwrap_or_default();
                 }
                 SettingAction::RescanModels => match self.rescan.try_send(()) {
-                    Ok(()) => self.scanning = true,
+                    Ok(()) => {
+                        self.scanning = true;
+                        self.failed_autoload_keys.clear();
+                    }
                     Err(_) => self.message = "无法启动扫描，请重启应用。".into(),
                 },
                 SettingAction::ActivateModel { pkg, builtin } => {
@@ -2294,6 +2378,10 @@ impl Shell {
                 hotkey_diagnostics: &self.snapshot.hotkey_diagnostics,
                 last_sm_transition: &self.snapshot.last_sm_transition,
                 last_self_test: self.snapshot.last_self_test.as_ref(),
+                captured_target_summary: &self.snapshot.captured_target_summary,
+                streaming_revision_count: self.snapshot.streaming_revision_count,
+                stream_guard_notice: self.snapshot.stream_guard_notice.as_deref(),
+                dismissed_errors: &self.dismissed_errors,
                 audio_status_text: &self.audio_status_text,
                 mic_permission: self.mic_permission,
                 input_monitoring_trusted: self.input_monitoring_trusted,
@@ -2409,12 +2497,15 @@ impl eframe::App for Shell {
                 } => {
                     trim_process_heap();
                     self.model_loading = false;
+                    self.model_error_detail = None;
+                    self.failed_autoload_keys.clear();
                     self.active_model_id = Some(id.clone());
                     self.active_model_label = label.clone();
                     self.active_model_builtin = Some(builtin);
                     self.config_store.get_mut().models.active_model_id = Some(id);
                     self.config_store.get_mut().models.active_model_builtin = Some(builtin);
                     self.save_config();
+                    self.pipeline.set_model_loading_status(false, None);
                     self.diag_logger.log(
                         LogLevel::Info,
                         "models",
@@ -2430,10 +2521,20 @@ impl eframe::App for Shell {
                         self.pipeline.simulator().tap();
                     }
                 }
-                Event::ModelLoadFailed(msg) => {
+                Event::ModelLoadFailed {
+                    id,
+                    builtin,
+                    detail,
+                } => {
                     self.model_loading = false;
-                    self.message = msg.clone();
-                    self.diag_logger.log(LogLevel::Warn, "models", &msg);
+                    self.failed_autoload_keys.insert((id, builtin));
+                    self.message = detail.clone();
+                    self.model_error_detail = Some(detail.clone());
+                    self.diag_logger.log(LogLevel::Warn, "models", &detail);
+                    // 用户目录模型加载失败时立即尝试回退至内置中文模型（不死循环重试同一个坏包）
+                    if self.model_slot.current().is_none() {
+                        should_autoload = true;
+                    }
                 }
                 Event::PathPicked { target, result } => match result {
                     Ok(Some(path)) => match target {
@@ -2585,6 +2686,14 @@ impl eframe::App for Shell {
                     ) {
                         trim_process_heap();
                     }
+                    if snap.phase == PipelinePhase::Done {
+                        self.done_auto_collapse_at = Some(Instant::now() + Duration::from_millis(2500));
+                    } else {
+                        self.done_auto_collapse_at = None;
+                    }
+                    if snap.phase == PipelinePhase::Listening {
+                        self.warning_dismissed = false;
+                    }
                     self.demo_state = None;
                     self.voice_state = VoiceState::from(snap.phase);
                     self.snapshot = snap;
@@ -2688,6 +2797,23 @@ impl eframe::App for Shell {
             return;
         }
 
+        if !self.floating_window_configured {
+            self.floating_window_configured = true;
+            platform::configure_floating_window_non_hiding();
+        }
+
+        // 完成态 2.5 秒后自动收起回到 44×44 小体积待机态（若用户提前点 × 则立即收起）
+        if self.snapshot.phase == PipelinePhase::Done
+            && let Some(deadline) = self.done_auto_collapse_at
+        {
+            if Instant::now() >= deadline {
+                self.done_auto_collapse_at = None;
+                self.pipeline.dismiss_error();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
         let elapsed_secs = self.started_at.elapsed().as_secs_f64();
         let state = self.effective_voice_state();
         let live_audio_level = if self.snapshot.phase == PipelinePhase::Listening {
@@ -2697,6 +2823,28 @@ impl eframe::App for Shell {
         };
         let perm_warning = self.floating_permission_warning();
 
+        // 光标跟随：定期经无障碍接口读取当前目标输入框光标屏幕坐标，将小 mic 窗贴靠光标右侧（绝不抢焦点）
+        let caret_poll_interval = if state == VoiceState::Listening {
+            Duration::from_millis(90)
+        } else {
+            Duration::from_millis(180)
+        };
+        if self.accessibility_permission.is_granted()
+            && self.last_caret_poll.elapsed() >= caret_poll_interval
+        {
+            self.last_caret_poll = Instant::now();
+            let my_pid = std::process::id() as i32;
+            if let Some(target) = query_frontmost_target()
+                && (target.pid != my_pid || self.launch.smoke_textbox)
+                && let Some(rect) = target.caret_rect
+            {
+                self.last_caret_rect = Some(rect);
+            }
+        }
+        if self.accessibility_permission.is_granted() {
+            ctx.request_repaint_after(caret_poll_interval);
+        }
+
         let floating_out = floating::show(
             ctx,
             &floating::FloatingModel {
@@ -2705,8 +2853,10 @@ impl eframe::App for Shell {
                 elapsed_secs,
                 snapshot: &self.snapshot,
                 live_audio_level,
-                display_mode: self.config_store.get().listen.floating_display_mode,
                 permission_warning: perm_warning.as_ref(),
+                model_loading: self.model_loading || self.scanning,
+                model_error_detail: self.model_error_detail.as_deref(),
+                warning_dismissed: self.warning_dismissed,
             },
         );
         if floating_out.desired_size != self.current_floating_size {
@@ -2715,6 +2865,73 @@ impl eframe::App for Shell {
                 floating_out.desired_size[0],
                 floating_out.desired_size[1],
             )));
+        }
+
+        // 将小 mic 窗（或提示条）锚定在最新捕获的光标旁并钳制在屏幕可见区域内
+        if let Some(caret) = self.last_caret_rect {
+            let (sw, sh) = platform::primary_screen_size();
+            let [w, h] = self.current_floating_size;
+            // 当 AX 返回整框而非窄光标时，贴靠输入框右上/右侧；窄光标时贴靠光标右侧偏上
+            let anchor_x = if caret.width <= 12.0 {
+                caret.x as f32 + caret.width as f32 + 12.0
+            } else {
+                (caret.x as f32 + caret.width as f32 - w).max(caret.x as f32 + 8.0)
+            };
+            let anchor_y = if caret.height <= 48.0 {
+                caret.y as f32 - 6.0
+            } else {
+                caret.y as f32 + 8.0
+            };
+            let clamped_x = anchor_x.clamp(12.0, (sw - w - 12.0).max(12.0));
+            let clamped_y = anchor_y.clamp(32.0, (sh - h - 16.0).max(32.0));
+            let moved_enough = self.last_floating_pos.is_none_or(|[px, py]| {
+                (px - clamped_x).abs() >= 3.0 || (py - clamped_y).abs() >= 3.0
+            });
+            if moved_enough {
+                self.last_floating_pos = Some([clamped_x, clamped_y]);
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
+                    clamped_x, clamped_y,
+                )));
+            }
+        }
+
+        if floating_out.dismiss {
+            // 将关闭的错误信息转入设置页诊断区留痕，绝不随关闭消失
+            let archived_msg = self
+                .snapshot
+                .error_message
+                .clone()
+                .or_else(|| self.snapshot.last_injection_error.clone())
+                .or_else(|| {
+                    if self.voice_state == VoiceState::Error {
+                        self.model_error_detail.clone()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if self.voice_state == VoiceState::Idle {
+                        perm_warning.as_ref().map(|w| format!("[{}] {}", w.badge, w.message))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(err_text) = archived_msg {
+                let entry = format!("[unix_ms={}] {}", now_unix_ms(), err_text);
+                self.dismissed_errors.push(entry.clone());
+                if self.dismissed_errors.len() > 30 {
+                    self.dismissed_errors.remove(0);
+                }
+                self.diag_logger
+                    .log(LogLevel::Info, "ui", &format!("用户点击浮窗 × 关闭并留痕：{err_text}"));
+            }
+            if perm_warning.is_some() && self.voice_state == VoiceState::Idle {
+                self.warning_dismissed = true;
+            }
+            self.done_auto_collapse_at = None;
+            self.demo_state = None;
+            self.voice_state = VoiceState::Idle;
+            self.pipeline.dismiss_error();
         }
         open |= floating_out.open_settings;
         if floating_out.open_diagnostics {

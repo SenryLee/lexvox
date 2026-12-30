@@ -258,6 +258,10 @@ pub struct SettingsModel<'a> {
     pub hotkey_diagnostics: &'a HotkeyDiagnostics,
     pub last_sm_transition: &'a str,
     pub last_self_test: Option<&'a SyntheticFnTestReport>,
+    pub captured_target_summary: &'a str,
+    pub streaming_revision_count: u64,
+    pub stream_guard_notice: Option<&'a str>,
+    pub dismissed_errors: &'a [String],
     pub audio_status_text: &'a str,
     pub mic_permission: MicPermissionStatus,
     pub input_monitoring_trusted: bool,
@@ -1619,13 +1623,14 @@ fn render_model_row(
                         } else {
                             theme::STATUS_BAD_FG
                         };
+                        let line = if let Some(detail) = &row.detail {
+                            format!("{code}  {detail}")
+                        } else {
+                            format!("{code}  {msg}")
+                        };
                         ui.add(
-                            egui::Label::new(theme::text_regular(
-                                format!("{code}  {msg}"),
-                                theme::FONT_CAPTION,
-                                color,
-                            ))
-                            .wrap(),
+                            egui::Label::new(theme::text_regular(line, theme::FONT_CAPTION, color))
+                                .wrap(),
                         );
                     }
                 });
@@ -3249,6 +3254,10 @@ fn page_advanced(
                     ),
                     format!("最近状态机迁移：{}", model.last_sm_transition),
                     format!(
+                        "最近捕获目标：{}（本会话流式修订 {} 次）",
+                        model.captured_target_summary, model.streaming_revision_count
+                    ),
+                    format!(
                         "触发配置：主键={} | 备用={} | 模式={} | FnLock反转自适应={}",
                         model.config.listen.primary_key.label(),
                         model.config.listen.fallback_key.label(),
@@ -3316,6 +3325,37 @@ fn page_advanced(
                                 )
                                 .wrap(),
                             );
+                        }
+                        if let Some(guard) = model.stream_guard_notice {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("流式防串扰守卫：{guard}"))
+                                        .font(theme::font_mono(theme::FONT_CAPTION))
+                                        .color(theme::STATUS_WARN_FG),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if !model.dismissed_errors.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(theme::text_medium(
+                                format!(
+                                    "已关闭浮窗错误留痕（共 {} 条，点击浮窗 × 后转入此处备查）：",
+                                    model.dismissed_errors.len()
+                                ),
+                                theme::FONT_CAPTION,
+                                theme::STATUS_BAD_FG,
+                            ));
+                            for entry in model.dismissed_errors.iter().rev().take(6) {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("• {entry}"))
+                                            .font(theme::font_mono(theme::FONT_CAPTION))
+                                            .color(theme::STATUS_BAD_FG),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
                     });
             });

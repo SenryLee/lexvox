@@ -134,6 +134,95 @@ pub fn activate_app() {
     }
 }
 
+/// 将 macOS 主悬浮指示窗配置为全空间可见且失活不隐藏（确保用户切换到 TextEdit 等目标应用时
+/// 小 mic 指示窗持续停留在光标旁且不抢夺输入焦点）。
+pub fn configure_floating_window_non_hiding() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *const c_void;
+            fn sel_registerName(name: *const c_char) -> *const c_void;
+            fn objc_msgSend();
+        }
+        // NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
+        const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8);
+        const NS_FLOATING_WINDOW_LEVEL: isize = 3;
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let sel_windows = sel_registerName(c"windows".as_ptr());
+            let sel_count = sel_registerName(c"count".as_ptr());
+            let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+            let sel_set_hides = sel_registerName(c"setHidesOnDeactivate:".as_ptr());
+            let sel_set_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+            let sel_set_level = sel_registerName(c"setLevel:".as_ptr());
+
+            let msg_obj: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_usize: unsafe extern "C" fn(*const c_void, *const c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_at: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> *const c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_bool: unsafe extern "C" fn(*const c_void, *const c_void, bool) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_set_usize: unsafe extern "C" fn(*const c_void, *const c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_set_isize: unsafe extern "C" fn(*const c_void, *const c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let app = msg_obj(cls, sel_shared);
+            if app.is_null() {
+                return;
+            }
+            let windows = msg_obj(app, sel_windows);
+            if windows.is_null() {
+                return;
+            }
+            let count = msg_usize(windows, sel_count);
+            if count > 0 {
+                let win = msg_at(windows, sel_obj_at, 0);
+                if !win.is_null() {
+                    msg_bool(win, sel_set_hides, false);
+                    msg_set_usize(win, sel_set_behavior, COLLECTION_BEHAVIOR);
+                    msg_set_isize(win, sel_set_level, NS_FLOATING_WINDOW_LEVEL);
+                }
+            }
+        }
+    }
+}
+
+/// 查询当前主屏幕逻辑尺寸 `(width, height)`，用于钳制光标跟随小窗不越界。
+pub fn primary_screen_size() -> (f32, f32) {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect {
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+        let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if b.w > 320.0 && b.h > 240.0 {
+            return (b.w as f32, b.h as f32);
+        }
+    }
+    (1440.0, 900.0)
+}
+
 /// 原生文件/目录选择器类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePickKind {

@@ -1,23 +1,30 @@
-//! 悬浮窗视图：按 `assets/design/voice-icon/SPEC.md` 呈现五态视觉，接入实时流式预览与待上屏定稿区。
-//!
-//! 明确区分两种文本视觉态（V2 验收项）：
-//! - **「预览中」**：暖色高亮标签 + 实时闪烁光标 `▍`，仅作流式预览、绝不上屏；
-//! - **「已定稿 · 待上屏」**：翠绿语义标签 + 稳态正文 + 待上屏队列条数，等待 V3 上屏消费。
+//! 紧凑型光标跟随麦克风指示窗（A 窗，2026-12-30 形态变更）：
+//! - 取消大预览浮窗，听写与待机态缩减为 44×44 小体积红白像素法槌指示标，随当前输入框光标移动；
+//! - 复用 `assets/design/voice-icon` 五态语义与参数化聆听声波动画；
+//! - 非聆听展开态（出错、已完成、权限/模型告警）提供明确可点的 `×` 关闭按钮（命中区 24×24，与「设置」区分离），
+//!   点击即收起回待机并将错误信息转入设置页诊断区留痕；
+//! - 聆听态隐藏 `×` 按钮防止说话期间误关（聆听中通过触发键停录或 Esc 取消）。
 
 use crate::{
     platform::SystemSettingsPane,
     theme,
     voice_icon::{self, VoiceAnimConfig, VoiceState},
 };
-use eframe::egui::{self, CornerRadius, Margin, Sense, Stroke, Vec2, ViewportCommand};
-use lexvox_core::{PipelineSnapshot, PreviewDisplayMode};
-use lexvox_store::FloatingDisplayMode;
+use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand};
+use lexvox_core::PipelineSnapshot;
 
-pub const FLOATING_SIZE: [f32; 2] = [264.0, 44.0];
-pub const FLOATING_COMPACT_LISTENING_SIZE: [f32; 2] = [348.0, 44.0];
-pub const FLOATING_WARN_SIZE: [f32; 2] = [468.0, 128.0];
-pub const FLOATING_EXPANDED_SIZE: [f32; 2] = [468.0, 164.0];
-pub const FLOATING_ERROR_SIZE: [f32; 2] = [468.0, 214.0];
+/// 待机/聆听/处理中：44×44 小体积麦克风指示窗（在 24–48px 克制尺寸范围内）。
+pub const FLOATING_MIC_SIZE: [f32; 2] = [44.0, 44.0];
+/// 兼容保留别名（默认初始尺寸）。
+pub const FLOATING_SIZE: [f32; 2] = FLOATING_MIC_SIZE;
+/// 模型冷加载中轻量胶囊。
+pub const FLOATING_LOADING_SIZE: [f32; 2] = [132.0, 40.0];
+/// 完成态紧凑确认胶囊（含可点 × 关闭按钮）。
+pub const FLOATING_DONE_SIZE: [f32; 2] = [116.0, 40.0];
+/// 权限缺失提示紧凑条（含可点 × 关闭按钮）。
+pub const FLOATING_WARN_SIZE: [f32; 2] = [356.0, 120.0];
+/// 出错态紧凑提示条（展示真实原因 + 重试/设置/× 关闭，与「设置」不打架）。
+pub const FLOATING_ERROR_SIZE: [f32; 2] = [376.0, 138.0];
 
 /// 悬浮窗显式权限/热键缺失告警条（绝不静默伪装成正常待机）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,8 +41,10 @@ pub struct FloatingModel<'a> {
     pub elapsed_secs: f64,
     pub snapshot: &'a PipelineSnapshot,
     pub live_audio_level: Option<f32>,
-    pub display_mode: FloatingDisplayMode,
     pub permission_warning: Option<&'a FloatingPermissionWarning>,
+    pub model_loading: bool,
+    pub model_error_detail: Option<&'a str>,
+    pub warning_dismissed: bool,
 }
 
 pub struct FloatingOutput {
@@ -44,37 +53,48 @@ pub struct FloatingOutput {
     pub open_system_settings: Option<SystemSettingsPane>,
     pub cycle_preview_state: bool,
     pub retry_injection: bool,
+    pub dismiss: bool,
     pub desired_size: [f32; 2],
 }
 
+/// 判断当前状态是否允许显示并触发关闭按钮 `×`（纯函数便于单测）。
+///
+/// 设计取舍：聆听中隐藏 `×` 防止说话期间误关；仅在出错态、完成态、待上屏态或权限告警展开态提供关闭入口。
+pub fn can_dismiss_in_state(
+    state: VoiceState,
+    has_pending_or_warning: bool,
+) -> bool {
+    match state {
+        VoiceState::Listening | VoiceState::Processing => false,
+        VoiceState::Error | VoiceState::Done => true,
+        VoiceState::Idle => has_pending_or_warning,
+    }
+}
+
 pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
-    if model.state.is_animated() {
+    if model.state.is_animated() || model.model_loading {
         ctx.request_repaint_after(model.anim.frame_interval());
     }
 
-    let has_detail = model.state != VoiceState::Idle
-        || !model.snapshot.preview_text.is_empty()
-        || !model.snapshot.all_committed_text.is_empty()
-        || !model.snapshot.last_injected_text.is_empty()
-        || model.snapshot.error_message.is_some();
+    let show_perm_banner = model.state == VoiceState::Idle
+        && !model.warning_dismissed
+        && model.permission_warning.is_some();
+    let show_loading_pill = model.state == VoiceState::Idle
+        && model.model_loading
+        && !show_perm_banner;
+    let show_done_pill = model.state == VoiceState::Done;
+    let show_error_card = model.state == VoiceState::Error;
 
-    let show_perm_banner =
-        model.state == VoiceState::Idle && !has_detail && model.permission_warning.is_some();
-
-    let show_detail = model.state == VoiceState::Error
-        || show_perm_banner
-        || (model.display_mode == FloatingDisplayMode::WaveAndText && has_detail);
-
-    let desired_size = if model.state == VoiceState::Error {
+    let desired_size = if show_error_card {
         FLOATING_ERROR_SIZE
     } else if show_perm_banner {
         FLOATING_WARN_SIZE
-    } else if show_detail {
-        FLOATING_EXPANDED_SIZE
-    } else if model.state == VoiceState::Listening {
-        FLOATING_COMPACT_LISTENING_SIZE
+    } else if show_loading_pill {
+        FLOATING_LOADING_SIZE
+    } else if show_done_pill {
+        FLOATING_DONE_SIZE
     } else {
-        FLOATING_SIZE
+        FLOATING_MIC_SIZE
     };
 
     let mut output = FloatingOutput {
@@ -83,487 +103,398 @@ pub fn show(ctx: &egui::Context, model: &FloatingModel<'_>) -> FloatingOutput {
         open_system_settings: None,
         cycle_preview_state: false,
         retry_injection: false,
+        dismiss: false,
         desired_size,
     };
 
-    let radius = if show_detail {
-        16
+    let allow_dismiss = can_dismiss_in_state(
+        model.state,
+        show_perm_banner || model.snapshot.pending_queue_len > 0,
+    );
+
+    // 仅当浮窗自身确实拥有键盘焦点且处于非聆听态时响应 Esc 关闭，绝不吞掉目标输入框的 Esc 语义。
+    if allow_dismiss
+        && ctx.input(|i| {
+            i.viewport().focused == Some(true) && i.key_pressed(egui::Key::Escape)
+        })
+    {
+        output.dismiss = true;
+    }
+
+    // 1. 紧凑 44×44 小体积麦克风指示窗（待机 / 聆听 / 处理中）
+    if !show_error_card && !show_perm_banner && !show_loading_pill && !show_done_pill {
+        let (fill, border_color) = match model.state {
+            VoiceState::Listening => (
+                theme::BG_HERO,
+                theme::BRAND_RED.linear_multiply(0.85),
+            ),
+            VoiceState::Processing => (theme::BG_FLOATING, theme::BRAND_WINE),
+            _ => (theme::BG_FLOATING, theme::BORDER_FLOATING),
+        };
+        let stroke_w = if model.state == VoiceState::Listening {
+            1.6
+        } else {
+            1.0
+        };
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(stroke_w, border_color))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(6)),
+            )
+            .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                let icon_size = Vec2::splat(28.0);
+                let icon_rect = Rect::from_center_size(full_rect.center(), icon_size);
+                voice_icon::paint_voice_icon_with_level(
+                    ui.painter(),
+                    icon_rect,
+                    model.state,
+                    model.anim,
+                    model.elapsed_secs,
+                    model.live_audio_level,
+                );
+
+                // 聆听态右上角加红点脉冲，增强 44×44 小窗一眼可辨度
+                if model.state == VoiceState::Listening {
+                    let pulse = ((model.elapsed_secs * 5.0).sin() * 0.5 + 0.5) as f32;
+                    let r = 2.6 + pulse * 0.9;
+                    ui.painter().circle_filled(
+                        Pos2::new(full_rect.right() - 4.0, full_rect.top() + 4.0),
+                        r,
+                        theme::BRAND_RED,
+                    );
+                }
+
+                let response = ui.interact(
+                    full_rect,
+                    ui.id().with("mic-badge-drag"),
+                    Sense::click_and_drag(),
+                );
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if response.clicked() && model.state == VoiceState::Idle {
+                    output.open_settings = true;
+                }
+                if response.secondary_clicked() {
+                    output.cycle_preview_state = true;
+                }
+            });
+        return output;
+    }
+
+    // 2. 轻量胶囊 / 出错与告警提示条（含明确可点 × 关闭按钮，命中区 24×24，与「设置」分区隔离）
+    let (bg_fill, border_stroke, radius) = if show_error_card {
+        (
+            theme::BG_FLOATING,
+            Stroke::new(1.2, theme::STATUS_BAD_FG.linear_multiply(0.55)),
+            14,
+        )
+    } else if show_perm_banner {
+        (
+            theme::BG_FLOATING,
+            Stroke::new(1.0, theme::STATUS_WARN_FG.linear_multiply(0.45)),
+            14,
+        )
     } else {
-        theme::RADIUS_FLOATING
+        (
+            theme::BG_FLOATING,
+            Stroke::new(1.0, theme::BORDER_FLOATING),
+            16,
+        )
     };
 
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::BG_FLOATING)
-                .stroke(Stroke::new(1.0, theme::BORDER_FLOATING))
+                .fill(bg_fill)
+                .stroke(border_stroke)
                 .corner_radius(CornerRadius::same(radius))
-                .inner_margin(Margin::symmetric(13, 8)),
+                .inner_margin(Margin::symmetric(10, 7)),
         )
         .show(ctx, |ui| {
             let full_rect = ui.max_rect();
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
 
-                // 顶栏：五态图标 + 状态指示 + 波形/倒计时 + 设置按钮
+                // 顶栏：图标 + 状态 + [右对齐：× 关闭按钮（最右独立大命中区）+ 设置按钮]
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
 
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                     voice_icon::paint_voice_icon_with_level(
                         ui.painter(),
                         icon_rect,
-                        model.state,
+                        if show_loading_pill {
+                            VoiceState::Processing
+                        } else {
+                            model.state
+                        },
                         model.anim,
                         model.elapsed_secs,
                         model.live_audio_level,
                     );
 
-                    match model.state {
-                        VoiceState::Idle => {
-                            ui.label(theme::text_semibold("LexVox", 13.5, theme::TEXT_PRIMARY));
-                            let (sep, _) =
-                                ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
-                            ui.painter().line_segment(
-                                [sep.center_top(), sep.center_bottom()],
-                                Stroke::new(1.0, theme::BORDER_LINE),
+                    if show_loading_pill {
+                        ui.label(theme::text_medium(
+                            "加载模型…",
+                            12.0,
+                            theme::TEXT_SECONDARY,
+                        ));
+                    } else if show_done_pill {
+                        ui.label(theme::text_medium(
+                            "已完成",
+                            12.5,
+                            theme::STATUS_GOOD_FG,
+                        ));
+                    } else if show_error_card {
+                        ui.label(theme::text_semibold("出错", 13.0, theme::STATUS_BAD_FG));
+                        if model.snapshot.pending_queue_len > 0 {
+                            theme::tag_pill(
+                                ui,
+                                &format!("待重试 {}", model.snapshot.pending_queue_len),
+                                theme::STATUS_BAD_FG,
+                                theme::STATUS_BAD_BG,
                             );
-                            if let Some(warn) = model.permission_warning {
-                                theme::tag_pill(
-                                    ui,
-                                    &warn.badge,
-                                    theme::STATUS_BAD_FG,
-                                    theme::STATUS_BAD_BG,
-                                );
-                            } else {
-                                ui.label(theme::text_regular("待机", 12.5, theme::TEXT_SECONDARY));
-                            }
-                            if model.snapshot.pending_queue_len > 0 {
-                                theme::tag_pill(
-                                    ui,
-                                    &format!("待上屏 {}", model.snapshot.pending_queue_len),
-                                    theme::STATUS_GOOD_FG,
-                                    theme::STATUS_GOOD_BG,
-                                );
-                            }
                         }
-                        VoiceState::Listening => {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 3.5, theme::BRAND_RED);
-                            ui.label(theme::text_medium(
-                                model.state.label(),
-                                13.0,
-                                model.state.accent_color(),
-                            ));
-                            let (wave_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::hover());
-                            voice_icon::paint_wave_strip_with_level(
-                                ui.painter(),
-                                wave_rect,
-                                model.anim,
-                                model.elapsed_secs,
-                                11,
-                                model.live_audio_level,
-                            );
-
-                            // 已用 / 剩余时长与 5 秒倒计时提醒（SPEC.md + spec §8.1）
-                            let timer = format!(
-                                "{} / 剩 {}",
-                                format_mmss(model.snapshot.segment_elapsed_ms),
-                                format_mmss(model.snapshot.remaining_ms)
-                            );
-                            let timer_color = if model.snapshot.countdown_warning {
-                                theme::STATUS_BAD_FG
-                            } else {
-                                theme::TEXT_SECONDARY
-                            };
-                            ui.label(theme::text_regular(timer, 11.5, timer_color));
-
-                            if model.snapshot.rollover_flash {
-                                theme::tag_pill(
-                                    ui,
-                                    &format!("已续段 #{}", model.snapshot.segment_index),
-                                    theme::STATUS_WARN_FG,
-                                    theme::STATUS_WARN_BG,
-                                );
-                            }
-                        }
-                        VoiceState::Processing => {
-                            ui.label(theme::text_medium(
-                                "识别中…",
-                                13.0,
-                                model.state.accent_color(),
-                            ));
-                            ui.label(theme::text_regular(
-                                "句末全上下文重解码",
-                                11.5,
-                                theme::TEXT_SECONDARY,
-                            ));
-                        }
-                        VoiceState::Done => {
-                            ui.label(theme::text_medium(
-                                "已完成",
-                                13.0,
-                                model.state.accent_color(),
-                            ));
-                            if model.snapshot.pending_queue_len > 0 {
-                                theme::tag_pill(
-                                    ui,
-                                    &format!(
-                                        "待上屏 · {} 句",
-                                        model.snapshot.pending_queue_len
-                                    ),
-                                    theme::STATUS_WARN_FG,
-                                    theme::STATUS_WARN_BG,
-                                );
-                            } else if model.snapshot.injected_count > 0 {
-                                theme::tag_pill(
-                                    ui,
-                                    &format!("已上屏 · {} 句", model.snapshot.injected_count),
-                                    theme::STATUS_GOOD_FG,
-                                    theme::STATUS_GOOD_BG,
-                                );
-                            }
-                        }
-                        VoiceState::Error => {
-                            ui.label(theme::text_medium("出错", 13.0, model.state.accent_color()));
-                            if model.snapshot.pending_queue_len > 0 {
-                                theme::tag_pill(
-                                    ui,
-                                    &format!("队列保留 {} 句", model.snapshot.pending_queue_len),
-                                    theme::STATUS_BAD_FG,
-                                    theme::STATUS_BAD_BG,
-                                );
-                            }
-                        }
+                    } else if let Some(warn) = model.permission_warning {
+                        theme::tag_pill(
+                            ui,
+                            &warn.badge,
+                            theme::STATUS_WARN_FG,
+                            theme::STATUS_WARN_BG,
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = egui::Frame::new()
-                            .fill(theme::BG_PANEL_SUBTLE)
-                            .stroke(Stroke::new(1.0, theme::BORDER_ROW))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(theme::text_medium(
-                                        "设置",
-                                        11.5,
-                                        theme::TEXT_SECONDARY,
-                                    ))
-                                    .sense(Sense::click()),
-                                )
-                            })
-                            .inner;
-                        if resp.clicked() {
-                            output.open_settings = true;
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        // 最右侧：独立 24×24 关闭按钮（×），位置与「设置」区明显间隔不打架
+                        if allow_dismiss && close_icon_button(ui).clicked() {
+                            output.dismiss = true;
+                        }
+                        if show_error_card || show_perm_banner {
+                            let settings_resp = ui.add(
+                                egui::Button::new(theme::text_medium(
+                                    "设置",
+                                    11.5,
+                                    theme::TEXT_SECONDARY,
+                                ))
+                                .fill(theme::BG_PANEL_SUBTLE)
+                                .stroke(Stroke::new(1.0, theme::BORDER_ROW))
+                                .corner_radius(CornerRadius::same(8)),
+                            );
+                            if settings_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if settings_resp.clicked() {
+                                output.open_settings = true;
+                            }
                         }
                     });
                 });
 
-                // 底栏：区分「预览中」「已定稿待上屏」「已上屏完成」「出错」四种语义视觉区
-                if show_detail {
-                    render_detail_strip(ui, model, &mut output);
+                // 详情区（仅出错态 / 权限告警态显示真实原因与直达操作）
+                if show_error_card {
+                    render_error_body(ui, model, &mut output);
+                } else if show_perm_banner
+                    && let Some(warn) = model.permission_warning
+                {
+                    render_warning_body(ui, warn, &mut output);
                 }
             });
 
-            let response = ui.interact(
+            // 空白背景仅支持拖拽移动（不把误点空白劫持成打开设置，避免与 × 关闭冲突）
+            let drag_resp = ui.interact(
                 full_rect,
-                ui.id().with("floating-drag"),
-                Sense::click_and_drag(),
+                ui.id().with("floating-card-drag"),
+                Sense::drag(),
             );
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if response.drag_started() {
+            if drag_resp.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if response.clicked() {
-                output.open_settings = true;
-            }
-            if response.secondary_clicked() {
-                output.cycle_preview_state = true;
             }
         });
 
     output
 }
 
-fn render_detail_strip(
+/// 明确的 24×24 命中区关闭按钮（×），带悬浮红底高亮与鼠标手型提示。
+fn close_icon_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered {
+        theme::STATUS_BAD_BG
+    } else {
+        theme::BG_PANEL_SUBTLE
+    };
+    let fg = if hovered {
+        theme::STATUS_BAD_FG
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let border = if hovered {
+        theme::STATUS_BAD_FG.linear_multiply(0.45)
+    } else {
+        theme::BORDER_ROW
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let d = 4.5;
+    ui.painter().line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        Stroke::new(1.6, fg),
+    );
+    ui.painter().line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+        Stroke::new(1.6, fg),
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("关闭提示并回到待机（错误详情仍保留在设置 → 高级诊断区）")
+}
+
+fn render_error_body(
     ui: &mut egui::Ui,
     model: &FloatingModel<'_>,
     output: &mut FloatingOutput,
 ) {
     let snap = model.snapshot;
+    let msg = snap
+        .error_message
+        .as_deref()
+        .or(snap.last_injection_error.as_deref())
+        .or(model.model_error_detail)
+        .unwrap_or("发生未知错误，请点「设置」查看诊断详情。");
 
-    if model.state == VoiceState::Error {
-        let msg = snap
-            .error_message
-            .as_deref()
-            .or(snap.last_injection_error.as_deref())
-            .unwrap_or("发生未知错误，请打开设置检查模型与麦克风/辅助功能权限。");
-        egui::Frame::new()
-            .fill(theme::STATUS_BAD_BG)
-            .stroke(Stroke::new(1.0, theme::STATUS_BAD_FG.linear_multiply(0.35)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    theme::tag_pill(ui, "上屏/管线错误", theme::STATUS_BAD_FG, theme::BG_MAIN);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(warn) = model.permission_warning {
-                            let sys_resp = ui.add(
-                                egui::Button::new(theme::text_medium(
-                                    &warn.button_label,
-                                    11.0,
-                                    theme::STATUS_BAD_FG,
-                                ))
-                                .fill(theme::BG_MAIN)
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            if sys_resp.clicked() {
-                                output.open_system_settings = Some(warn.target_pane);
-                            }
-                        }
-                        if snap.pending_queue_len > 0 {
-                            let retry_resp = ui.add(
-                                egui::Button::new(theme::text_medium(
-                                    "重试上屏",
-                                    11.0,
-                                    theme::BG_MAIN,
-                                ))
-                                .fill(theme::STATUS_BAD_FG)
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            if retry_resp.clicked() {
-                                output.retry_injection = true;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(theme::text_regular(
-                        truncate_tail(msg, 88),
-                        11.5,
-                        theme::STATUS_BAD_FG,
-                    ))
-                    .wrap(),
-                );
-                if !snap.all_committed_text.is_empty() {
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Label::new(theme::text_medium(
-                            format!("待重试：{}", truncate_tail(&snap.all_committed_text, 48)),
-                            12.0,
-                            theme::TEXT_PRIMARY,
+    egui::Frame::new()
+        .fill(theme::STATUS_BAD_BG)
+        .stroke(Stroke::new(1.0, theme::STATUS_BAD_FG.linear_multiply(0.32)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(theme::text_regular(
+                    truncate_tail(msg, 96),
+                    11.5,
+                    theme::STATUS_BAD_FG,
+                ))
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(theme::text_medium(
+                            "查看诊断",
+                            11.0,
+                            theme::TEXT_SECONDARY,
                         ))
-                        .wrap(),
-                    );
+                        .fill(theme::BG_MAIN)
+                        .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    output.open_diagnostics = true;
+                }
+                if let Some(warn) = model.permission_warning
+                    && ui
+                        .add(
+                            egui::Button::new(theme::text_medium(
+                                &warn.button_label,
+                                11.0,
+                                theme::STATUS_BAD_FG,
+                            ))
+                            .fill(theme::BG_MAIN)
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                {
+                    output.open_system_settings = Some(warn.target_pane);
+                }
+                if snap.pending_queue_len > 0
+                    && ui
+                        .add(
+                            egui::Button::new(theme::text_medium(
+                                "重试上屏",
+                                11.0,
+                                Color32::WHITE,
+                            ))
+                            .fill(theme::STATUS_BAD_FG)
+                            .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
+                {
+                    output.retry_injection = true;
                 }
             });
-        return;
-    }
-
-    match snap.display_mode {
-        PreviewDisplayMode::StreamingPreview => {
-            // 「预览中」：暖底红边 + 预览中徽标 + 闪烁光标，明确标示仅预览、不上屏
-            egui::Frame::new()
-                .fill(theme::BG_HERO)
-                .stroke(Stroke::new(1.0, theme::BORDER_HERO))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::tag_pill(ui, "预览中", theme::PRIMARY_ACTION, theme::BG_NAV_ACTIVE);
-                        if snap.pending_queue_len > 0 {
-                            theme::tag_pill(
-                                ui,
-                                &format!("前序已定稿 {}", snap.pending_queue_len),
-                                theme::STATUS_GOOD_FG,
-                                theme::STATUS_GOOD_BG,
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(theme::text_regular(
-                                "流式预览 · 暂不上屏",
-                                11.0,
-                                theme::TEXT_SECONDARY,
-                            ));
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let display = format!("{}▍", truncate_tail(&snap.preview_text, 54));
-                    ui.add(
-                        egui::Label::new(theme::text_medium(display, 13.5, theme::TEXT_PRIMARY))
-                            .wrap(),
-                    );
-                });
-        }
-        PreviewDisplayMode::FinalizedPending => {
-            // 「已定稿待上屏」：暖黄/绿标 + 稳态正文 + 待上屏队列标注
-            egui::Frame::new()
-                .fill(theme::STATUS_WARN_BG)
-                .stroke(Stroke::new(
-                    1.0,
-                    theme::STATUS_WARN_FG.linear_multiply(0.32),
-                ))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::tag_pill(ui, "已定稿待上屏", theme::STATUS_WARN_FG, theme::BG_MAIN);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let retry_resp = ui.add(
-                                egui::Button::new(theme::text_medium(
-                                    format!("重试 ({})", snap.pending_queue_len),
-                                    11.0,
-                                    theme::STATUS_WARN_FG,
-                                ))
-                                .fill(theme::BG_MAIN)
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            if retry_resp.clicked() {
-                                output.retry_injection = true;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let text = if !snap.all_committed_text.is_empty() {
-                        &snap.all_committed_text
-                    } else {
-                        &snap.latest_committed_text
-                    };
-                    ui.add(
-                        egui::Label::new(theme::text_medium(
-                            truncate_tail(text, 58),
-                            13.5,
-                            theme::TEXT_PRIMARY,
-                        ))
-                        .wrap(),
-                    );
-                });
-        }
-        PreviewDisplayMode::InjectedDone => {
-            // 「已上屏完成」：翠绿语义卡片 + 纠错润色后的最终定稿文本
-            egui::Frame::new()
-                .fill(theme::STATUS_GOOD_BG)
-                .stroke(Stroke::new(
-                    1.0,
-                    theme::STATUS_GOOD_FG.linear_multiply(0.32),
-                ))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::tag_pill(ui, "已纠错上屏", theme::STATUS_GOOD_FG, theme::BG_MAIN);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(theme::text_regular(
-                                format!("累计 {} 句 · 已上屏不回改", snap.injected_count),
-                                11.0,
-                                theme::STATUS_GOOD_FG,
-                            ));
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(theme::text_medium(
-                            truncate_tail(&snap.last_injected_text, 58),
-                            13.5,
-                            theme::TEXT_PRIMARY,
-                        ))
-                        .wrap(),
-                    );
-                });
-        }
-        PreviewDisplayMode::Empty => {
-            if model.state == VoiceState::Idle
-                && let Some(warn) = model.permission_warning
-            {
-                egui::Frame::new()
-                    .fill(theme::STATUS_WARN_BG)
-                    .stroke(Stroke::new(
-                        1.0,
-                        theme::STATUS_WARN_FG.linear_multiply(0.35),
-                    ))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            theme::tag_pill(ui, &warn.badge, theme::STATUS_WARN_FG, theme::BG_MAIN);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let diag_resp = ui.add(
-                                        egui::Button::new(theme::text_medium(
-                                            "诊断",
-                                            11.0,
-                                            theme::TEXT_SECONDARY,
-                                        ))
-                                        .fill(theme::BG_MAIN)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    );
-                                    if diag_resp.clicked() {
-                                        output.open_diagnostics = true;
-                                    }
-                                    let open_resp = ui.add(
-                                        egui::Button::new(theme::text_medium(
-                                            &warn.button_label,
-                                            11.0,
-                                            theme::BG_MAIN,
-                                        ))
-                                        .fill(theme::STATUS_WARN_FG)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    );
-                                    if open_resp.clicked() {
-                                        output.open_system_settings = Some(warn.target_pane);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(theme::text_regular(
-                                truncate_tail(&warn.message, 84),
-                                11.5,
-                                theme::STATUS_WARN_FG,
-                            ))
-                            .wrap(),
-                        );
-                    });
-                return;
-            }
-            let hint = match model.state {
-                VoiceState::Listening => "正在聆听…（普通话约每 640 ms 刷新一批流式预览）",
-                VoiceState::Processing => "正在执行全上下文重解码并定稿…",
-                VoiceState::Done => "本次录音已完成，未检测到有效语音。",
-                _ => "就绪",
-            };
-            egui::Frame::new()
-                .fill(theme::BG_PANEL_SUBTLE)
-                .stroke(Stroke::new(1.0, theme::BORDER_LINE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(theme::text_regular(hint, 12.0, theme::TEXT_SECONDARY));
-                });
-        }
-    }
+        });
 }
 
-fn format_mmss(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("{mins:02}:{secs:02}")
+fn render_warning_body(
+    ui: &mut egui::Ui,
+    warn: &FloatingPermissionWarning,
+    output: &mut FloatingOutput,
+) {
+    egui::Frame::new()
+        .fill(theme::STATUS_WARN_BG)
+        .stroke(Stroke::new(1.0, theme::STATUS_WARN_FG.linear_multiply(0.32)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(theme::text_regular(
+                    truncate_tail(&warn.message, 84),
+                    11.5,
+                    theme::STATUS_WARN_FG,
+                ))
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(theme::text_medium(
+                            &warn.button_label,
+                            11.0,
+                            Color32::WHITE,
+                        ))
+                        .fill(theme::STATUS_WARN_FG)
+                        .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    output.open_system_settings = Some(warn.target_pane);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(theme::text_medium(
+                            "诊断",
+                            11.0,
+                            theme::TEXT_SECONDARY,
+                        ))
+                        .fill(theme::BG_MAIN)
+                        .corner_radius(CornerRadius::same(7)),
+                    )
+                    .clicked()
+                {
+                    output.open_diagnostics = true;
+                }
+            });
+        });
 }
 
 fn truncate_tail(s: &str, max_chars: usize) -> String {
@@ -581,9 +512,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timer_and_tail_truncation_preserve_utf8_boundaries() {
-        assert_eq!(format_mmss(0), "00:00");
-        assert_eq!(format_mmss(125_000), "02:05");
+    fn dismiss_button_is_hidden_while_listening_and_allowed_on_error_or_done() {
+        assert!(!can_dismiss_in_state(VoiceState::Listening, true));
+        assert!(!can_dismiss_in_state(VoiceState::Processing, true));
+        assert!(can_dismiss_in_state(VoiceState::Error, false));
+        assert!(can_dismiss_in_state(VoiceState::Done, false));
+        assert!(!can_dismiss_in_state(VoiceState::Idle, false));
+        assert!(can_dismiss_in_state(VoiceState::Idle, true));
+    }
+
+    #[test]
+    fn mic_window_dimensions_are_compact_and_truncation_is_utf8_safe() {
+        assert!((24.0..=48.0).contains(&FLOATING_MIC_SIZE[0]));
+        assert!((24.0..=48.0).contains(&FLOATING_MIC_SIZE[1]));
         assert_eq!(
             truncate_tail("民法典第三百五十六条", 20),
             "民法典第三百五十六条"

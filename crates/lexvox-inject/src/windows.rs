@@ -5,13 +5,16 @@
 //! - 备选模式：`CF_UNICODETEXT` 剪贴板备份/写入 + `SendInput(Ctrl+V)` + 恢复原剪贴板。
 //! 本棒在 macOS 交叉 `cargo check --target x86_64-pc-windows-msvc` 验证编译，Windows 真机验收留待后续切片。
 
-use crate::{InjectError, InjectOutcome, InjectionConfig, InjectionMode, PermissionStatus};
+use crate::{
+    InjectError, InjectOutcome, InjectionConfig, InjectionMode, PermissionStatus, TargetAppInfo,
+};
 use std::{ffi::c_void, mem::size_of, ptr, thread, time::Duration};
 
 const INPUT_KEYBOARD: u32 = 1;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
 
+const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
 const VK_CONTROL: u16 = 0x11;
 const VK_V: u16 = 0x56;
@@ -65,6 +68,8 @@ struct INPUT {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
     fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -84,6 +89,43 @@ unsafe extern "system" {
 pub fn check_permission() -> PermissionStatus {
     // Windows 标准进程无需单独系统权限弹窗，但目标为管理员窗口时会被 UIPI 拦截（发送期感知）。
     PermissionStatus::Granted
+}
+
+pub fn query_frontmost_target() -> Option<TargetAppInfo> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        Some(TargetAppInfo {
+            pid: pid as i32,
+            ..TargetAppInfo::default()
+        })
+    }
+}
+
+pub fn apply_streaming_diff(
+    delete_chars: usize,
+    insert_text: &str,
+    cfg: &InjectionConfig,
+) -> Result<InjectOutcome, InjectError> {
+    if delete_chars > 0 {
+        let mut backs = Vec::with_capacity(delete_chars * 2);
+        for _ in 0..delete_chars {
+            backs.push(keyboard_input(VK_BACK, 0, 0));
+            backs.push(keyboard_input(VK_BACK, 0, KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(&backs)?;
+    }
+    if insert_text.is_empty() {
+        return Ok(InjectOutcome {
+            mode_used: cfg.mode,
+            char_count: 0,
+        });
+    }
+    inject_text(insert_text, cfg)
 }
 
 pub fn inject_text(text: &str, cfg: &InjectionConfig) -> Result<InjectOutcome, InjectError> {
