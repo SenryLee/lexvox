@@ -1,6 +1,24 @@
 # Changelog
 
-本文件按 SemVer 记录法锤语音输入法（LexVox）各阶段已完成交付与已知限制，口径与 `docs/spec.md` 及各验证报告（`docs/v0-verification.md`–`docs/v5-hotfix-0.1.2-report.md`）一致，不夸大未真机验证项。
+本文件按 SemVer 记录法锤语音输入法（LexVox）各阶段已完成交付与已知限制，口径与 `docs/spec.md` 及各验证报告（`docs/v0-verification.md`–`docs/v5-hotfix-0.1.3-report.md`）一致，不夸大未真机验证项。
+
+## [0.1.3] - 2026-12-30
+
+### 第 2 轮 Fn 排障根因与原始事件诊断闭环
+- **查明负责人 0.1.2 复验失败根因（不宣称物理 Fn 已修好）**：经 `tccd` 系统日志取证，负责人实际启动了仓库 `dist/LexVox.app`（`v0.1.2`，`CDHash=74453ed4...`，与 `/Applications/LexVox.app` 双副本并存），而 macOS 27.3 TCC 数据库内仍残留 `v0.1.1` 的 `CDHash=090c47e6...`，导致 `kTCCServiceListenEvent` 与 `kTCCServiceAccessibility` 在全部 5 次运行中均被 `tccd` 拒放（仅拨动系统设置开关不会刷新 ad-hoc CDHash）。本机仅连接内置 `Apple Internal Keyboard / Trackpad`（`AppleFnUsageType=0`），在 TCC 真正放行前尚无硬件不送 Fn 的证据，故暂保留 `Fn / Globe` 为主键（同时监听 `Option + Space` 备用键），并新增单键预设 `Right Option`（`keycode 61`）与自动切换告警。
+- **更正并加固 `lexvox-hotkey` 事件层与原始事件诊断**：
+  - `event_tap_callback` 全面去锁、去磁盘 I/O（改为无锁 `AtomicU64` + 有界 `try_send(256)`），消除高负载下被系统 `kCGEventTapDisabledByTimeout` 禁用的风险；
+  - 统一 `CFRunLoopAddSource` 与 `CFRunLoopRunInMode` 为 `kCFRunLoopDefaultMode`，并补齐 `kCGHIDEventTap → kCGSessionEventTap` 回退；
+  - 默认开启脱敏原始键盘事件日志 `logs/hotkey-events.log`（`0600` 权限、256 KiB 自动轮转，不含录音与转写内容），记录每次 `FlagsChanged`/`KeyDown`/`TapDisabled` 的类型、keycode、修饰键位标志与 `[SM_TRANSITION]` 状态机迁移原因；合成自测明确与物理计数隔离，不污染 `fn_event_count`。
+- **诊断页增强与防错位机制（`lexvox-app`）**：
+  - 设置页「高级」顶部（托盘「权限与诊断…」直达）新增三项核心计数卡片（`原始事件`、`物理 Fn 计数`、`备用键计数`）、`Tap 被禁次数`、最近原始事件与最近状态机迁移及原因、`CDHash` 与非 `/Applications/LexVox.app` 多副本启动告警；
+  - 内置「其他键 > 0 且物理 Fn = 0」自动判定横幅（一键切换至 `Option + Space` 或 `Right Option`），并新增「一键复制诊断文本」「复制 TCC 重置命令」「打开日志目录」按钮。
+- **测试与打包**：
+  - 全工作区测试由 80 项增至 **82 项全绿**（+2 项），`clippy -D warnings`、`x86_64-pc-windows-msvc` 交叉检查零警告，「待推出」检索零命中；
+  - 产出 `dist/LexVox-0.1.3-macos-arm64.dmg`（49.61 MB）与 `.zip`（48.15 MB，ad-hoc 签名，`CDHash=63227ca2...`，保留 `0.1.2`/`0.1.1`/`0.1.0` 产物），并已在 `open -n dist/LexVox.app` Finder 启动与打包 `--self-test` 上验证线程存活、`0600` 事件日志、合成 Fn→`Listening(Locked)` 及真实 CoreAudio 非零电平帧。
+  - **仍待负责人物理真机验证**：覆盖安装到 `/Applications/LexVox.app` 并执行 `tccutil reset` 重授三项权限后的物理 Fn ×5 / Option+Space ×5 原始事件计数、真人语音直键入 TextEdit、密码框拦截及 Windows 真机。
+
+---
 
 ## [0.1.2] - 2026-12-30
 
