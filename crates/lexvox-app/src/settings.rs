@@ -110,6 +110,7 @@ pub enum SettingAction {
     StartKeyboardProbe,
     CancelKeyboardProbe,
     SwitchToFallbackKey,
+    SwitchPrimaryTo(TriggerKeySetting),
     SaveTriggerKeys,
     SaveTriggerConfig,
     RefreshInputDevices,
@@ -161,6 +162,8 @@ pub enum SettingAction {
     ExportDiagnosticLog(PathBuf),
     RunSyntheticFnSelfTest { dispatch_to_pipeline: bool },
     CopyDiagnosticSummary,
+    CopyTccResetCommand,
+    OpenLogsFolder,
     SaveHookConfig,
     PickHookPath,
 }
@@ -253,6 +256,7 @@ pub struct SettingsModel<'a> {
     pub active_model_builtin: Option<bool>,
     pub hotkey_status_text: &'a str,
     pub hotkey_diagnostics: &'a HotkeyDiagnostics,
+    pub last_sm_transition: &'a str,
     pub last_self_test: Option<&'a SyntheticFnTestReport>,
     pub audio_status_text: &'a str,
     pub mic_permission: MicPermissionStatus,
@@ -262,6 +266,8 @@ pub struct SettingsModel<'a> {
     pub mic_monitor_snapshot: &'a MicLevelSnapshot,
     pub live_audio_level: f32,
     pub bundle_id: &'a str,
+    pub app_cdhash: &'a str,
+    pub multi_copy_warning: Option<&'a str>,
     pub exe_path: &'a str,
     pub input_devices: &'a [InputDeviceInfo],
     pub pending_queue_len: usize,
@@ -2996,6 +3002,97 @@ fn page_advanced(
                     );
                 });
 
+                // 三个核心诊断计数速览条（总原始事件 / 物理 Fn 计数 / 备用键计数）
+                let hd = model.hotkey_diagnostics;
+                ui.horizontal_wrapped(|ui| {
+                    theme::tag_pill(
+                        ui,
+                        &format!(
+                            "原始事件：FlagsChanged {} / KeyDown {} / KeyUp {}",
+                            hd.raw_flags_changed_count, hd.raw_key_down_count, hd.raw_key_up_count
+                        ),
+                        theme::TEXT_PRIMARY,
+                        theme::BG_PANEL_SUBTLE,
+                    );
+                    theme::tag_pill(
+                        ui,
+                        &format!("物理 Fn 计数：{}", hd.fn_event_count),
+                        if hd.fn_event_count > 0 {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_WARN_FG
+                        },
+                        if hd.fn_event_count > 0 {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_WARN_BG
+                        },
+                    );
+                    theme::tag_pill(
+                        ui,
+                        &format!("备用键计数：{}", hd.fallback_event_count),
+                        if hd.fallback_event_count > 0 {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
+                        if hd.fallback_event_count > 0 {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::BG_PANEL_SUBTLE
+                        },
+                    );
+                    theme::tag_pill(
+                        ui,
+                        &format!("Tap 被禁次数：{}", hd.total_disabled_count()),
+                        if hd.total_disabled_count() == 0 {
+                            theme::STATUS_GOOD_FG
+                        } else {
+                            theme::STATUS_BAD_FG
+                        },
+                        if hd.total_disabled_count() == 0 {
+                            theme::STATUS_GOOD_BG
+                        } else {
+                            theme::STATUS_BAD_BG
+                        },
+                    );
+                });
+
+                if let Some(copy_warn) = model.multi_copy_warning {
+                    notice_banner(ui, copy_warn, theme::STATUS_WARN_FG, theme::STATUS_WARN_BG);
+                }
+
+                // 自动判定口径：其他键/备用键可送达但物理 Fn 恒为 0 -> 提示该键盘/系统不向第三方 Tap 投递 Fn 并提供一键切换
+                if !cfg!(windows)
+                    && (hd.raw_flags_changed_count + hd.raw_key_down_count) > 0
+                    && hd.fallback_event_count > 0
+                    && hd.fn_event_count == 0
+                {
+                    theme::notice_frame(theme::STATUS_BAD_BG, theme::STATUS_BAD_FG).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::text_regular(
+                                "诊断判定：已收到其他按键与备用键事件，但 Fn 事件计数仍为 0，说明当前键盘或系统路径未向第三方 Tap 投递 Fn，建议切换默认触发键：",
+                                theme::FONT_CONTROL,
+                                theme::STATUS_BAD_FG,
+                            ));
+                            if theme::compact_button(ui, "切至 Option + Space", true, true)
+                                .clicked()
+                            {
+                                actions.push(SettingAction::SwitchPrimaryTo(
+                                    TriggerKeySetting::MacOptionSpace,
+                                ));
+                            }
+                            if theme::compact_button(ui, "切至 Right Option", false, true).clicked()
+                            {
+                                actions.push(SettingAction::SwitchPrimaryTo(
+                                    TriggerKeySetting::MacRightOption,
+                                ));
+                            }
+                        });
+                    });
+                }
+
                 // 快捷操作栏
                 ui.horizontal_wrapped(|ui| {
                     if theme::compact_button(ui, "刷新并重连热键", true, true).clicked() {
@@ -3032,8 +3129,16 @@ fn page_advanced(
                     {
                         actions.push(SettingAction::ToggleMicMonitor);
                     }
-                    if theme::compact_button(ui, "复制诊断摘要", false, true).clicked() {
+                    if theme::compact_button(ui, "一键复制诊断文本", false, true).clicked() {
                         actions.push(SettingAction::CopyDiagnosticSummary);
+                    }
+                    if !cfg!(windows)
+                        && theme::compact_button(ui, "复制 TCC 重置命令", false, true).clicked()
+                    {
+                        actions.push(SettingAction::CopyTccResetCommand);
+                    }
+                    if theme::compact_button(ui, "打开日志目录", false, true).clicked() {
+                        actions.push(SettingAction::OpenLogsFolder);
                     }
                 });
 
@@ -3087,6 +3192,15 @@ fn page_advanced(
                 } else {
                     -60.0
                 };
+                let last_raw_line = hd
+                    .last_raw_event
+                    .as_ref()
+                    .map(|s| s.short_summary())
+                    .unwrap_or_else(|| "尚未收到任何原始 Tap 按键事件".to_owned());
+                let raw_log_path = hd
+                    .event_log_path
+                    .as_deref()
+                    .unwrap_or("未启用");
                 let diag_rows = [
                     format!(
                         "权限三态：麦克风={} | 输入监控={} | 辅助功能={}",
@@ -3103,17 +3217,37 @@ fn page_advanced(
                         }
                     ),
                     format!(
-                        "热键 Tap：{}（created={} running={} enabled={} ticks={} 禁用超时={} 禁用输入={} 重启成功={} 重启失败={}）",
+                        "热键 Tap：{}（placement={} mask={} add={} run={} created={} running={} enabled={} perm={} ticks={} 禁用超时={} 禁用输入={} 重启成功={} 重启失败={}）",
                         hd.tap_state_label(),
+                        hd.tap_placement,
+                        hd.event_mask_desc,
+                        hd.runloop_add_mode,
+                        hd.runloop_run_mode,
                         hd.tap_created,
                         hd.tap_running,
                         hd.tap_enabled,
+                        hd.permission_granted,
                         hd.runloop_ticks,
                         hd.disabled_by_timeout_count,
                         hd.disabled_by_user_input_count,
                         hd.reenable_success_count,
                         hd.reenable_failed_count
                     ),
+                    format!(
+                        "原始事件计数：FlagsChanged={} | KeyDown={} | KeyUp={} | 物理Fn={} | 备用键={} | 日志丢弃={}",
+                        hd.raw_flags_changed_count,
+                        hd.raw_key_down_count,
+                        hd.raw_key_up_count,
+                        hd.fn_event_count,
+                        hd.fallback_event_count,
+                        hd.raw_dropped_log_count
+                    ),
+                    format!("最近原始事件：{last_raw_line}"),
+                    format!(
+                        "最近解码事件（{}）：{}",
+                        last_ev_time, hd.last_event_summary
+                    ),
+                    format!("最近状态机迁移：{}", model.last_sm_transition),
                     format!(
                         "触发配置：主键={} | 备用={} | 模式={} | FnLock反转自适应={}",
                         model.config.listen.primary_key.label(),
@@ -3126,10 +3260,6 @@ fn page_advanced(
                         }
                     ),
                     format!(
-                        "最近按键事件（{}）：{}",
-                        last_ev_time, hd.last_event_summary
-                    ),
-                    format!(
                         "麦克风链路：{}（{}）| 电平：{:.1} dBFS (RMS {:.4}, Peak {:.4}, 帧 {} / 有效 {})",
                         model.mic_health.short_label(),
                         model.mic_health.detail(),
@@ -3139,10 +3269,12 @@ fn page_advanced(
                         mon.frames_received,
                         mon.non_zero_frames
                     ),
+                    format!("原始事件日志：{raw_log_path}"),
                     format!(
-                        "应用身份：LexVox v{} | Bundle ID={} | 可执行文件={}",
+                        "应用身份：LexVox v{} | Bundle ID={} | CDHash={} | 可执行文件={}",
                         env!("CARGO_PKG_VERSION"),
                         model.bundle_id,
+                        model.app_cdhash,
                         model.exe_path
                     ),
                 ];
@@ -3612,7 +3744,11 @@ fn platform_trigger_key_settings() -> &'static [TriggerKeySetting] {
             TriggerKeySetting::WinCtrlSpace,
         ]
     } else {
-        &[TriggerKeySetting::MacFn, TriggerKeySetting::MacOptionSpace]
+        &[
+            TriggerKeySetting::MacFn,
+            TriggerKeySetting::MacOptionSpace,
+            TriggerKeySetting::MacRightOption,
+        ]
     }
 }
 
@@ -3621,6 +3757,7 @@ pub fn to_hotkey_key(setting: TriggerKeySetting) -> TriggerKey {
     match setting {
         TriggerKeySetting::MacFn => TriggerKey::MacFn,
         TriggerKeySetting::MacOptionSpace => TriggerKey::MacOptionSpace,
+        TriggerKeySetting::MacRightOption => TriggerKey::MacRightOption,
         TriggerKeySetting::WinRightCtrl => TriggerKey::WinRightCtrl,
         TriggerKeySetting::WinCtrlSpace => TriggerKey::WinCtrlSpace,
     }
@@ -3631,6 +3768,7 @@ pub fn from_hotkey_key(key: TriggerKey) -> TriggerKeySetting {
     match key {
         TriggerKey::MacFn => TriggerKeySetting::MacFn,
         TriggerKey::MacOptionSpace => TriggerKeySetting::MacOptionSpace,
+        TriggerKey::MacRightOption => TriggerKeySetting::MacRightOption,
         TriggerKey::WinRightCtrl => TriggerKeySetting::WinRightCtrl,
         TriggerKey::WinCtrlSpace => TriggerKeySetting::WinCtrlSpace,
     }

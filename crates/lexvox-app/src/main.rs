@@ -690,6 +690,8 @@ struct Shell {
     mic_monitor_snapshot: MicLevelSnapshot,
     last_perm_poll: Instant,
     was_any_focused: bool,
+    app_cdhash: String,
+    multi_copy_warning: Option<String>,
     exe_path_display: String,
     self_test_ran: bool,
     mic_probe_done: bool,
@@ -810,6 +812,7 @@ impl Shell {
         let exe_path_display = env::current_exe()
             .map(|p| redact_user_paths(&p.display().to_string()))
             .unwrap_or_else(|_| "未知".to_owned());
+        let (app_cdhash, multi_copy_warning) = platform::current_app_cdhash_and_copy_warning();
 
         // 首次启动 / 未授权时通过官方系统 API 主动触发授权路径（绝不用假弹窗冒充系统弹窗；
         // 自动化冒烟或显式 --no-permission-prompt 时跳过交互提示，防止无人值守阻塞）。
@@ -900,16 +903,21 @@ impl Shell {
 
         let primary_key = to_hotkey_key(app_cfg.listen.primary_key);
         let fallback_key = to_hotkey_key(app_cfg.listen.fallback_key);
+        let hotkey_event_log_path = store_dirs.logs_dir().join("hotkey-events.log");
         let hotkey = if launch.simulated_hotkey || launch.auto_trigger {
             HotkeyController::simulated_only(primary_key, "自动化模拟触发模式")
         } else {
-            HotkeyController::start(primary_key, fallback_key)
+            HotkeyController::start_with_log(
+                primary_key,
+                fallback_key,
+                Some(hotkey_event_log_path),
+            )
         };
         let hotkey_status_text = hotkey.live_status().summary();
         let initial_hotkey_diag = hotkey.diagnostics();
         diag_logger.log(
             if initial_hotkey_diag.simulated_only
-                || (initial_hotkey_diag.tap_created && initial_hotkey_diag.tap_enabled)
+                || initial_hotkey_diag.is_effectively_active()
             {
                 LogLevel::Info
             } else {
@@ -917,12 +925,17 @@ impl Shell {
             },
             "perm",
             &format!(
-                "启动权限与热键状态：mic={:?} input_monitoring={} accessibility={} tap_created={} tap_enabled={} error={:?}",
+                "启动权限与热键状态：cdhash={} mic={:?} input_monitoring={} accessibility={} placement={} add_mode={} run_mode={} tap_created={} tap_enabled={} perm={} error={:?}",
+                app_cdhash,
                 mic_permission,
                 input_monitoring_trusted,
                 accessibility_permission.is_granted(),
+                initial_hotkey_diag.tap_placement,
+                initial_hotkey_diag.runloop_add_mode,
+                initial_hotkey_diag.runloop_run_mode,
                 initial_hotkey_diag.tap_created,
                 initial_hotkey_diag.tap_enabled,
+                initial_hotkey_diag.permission_granted,
                 initial_hotkey_diag.last_error
             ),
         );
@@ -1039,6 +1052,8 @@ impl Shell {
             mic_monitor_snapshot: MicLevelSnapshot::default(),
             last_perm_poll: Instant::now(),
             was_any_focused: true,
+            app_cdhash,
+            multi_copy_warning,
             exe_path_display,
             self_test_ran: false,
             mic_probe_done: false,
@@ -1206,11 +1221,18 @@ impl Shell {
         } else {
             -60.0
         };
+        let last_raw = hd
+            .last_raw_event
+            .as_ref()
+            .map(|s| s.short_summary())
+            .unwrap_or_else(|| "none".to_owned());
         let raw = format!(
-            "App: LexVox v{}\nBundleId: {}\nExecutable: {}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nPermissions: mic={} | input_monitoring={} | accessibility={}\nHotkeyTap: {} (created={} running={} enabled={} ticks={} disabled_timeout={} disabled_input={} reenable_ok={} reenable_fail={})\nHotkeyError: {}\nTrigger: primary={} | fallback={} | mode={:?} | hold_ms={} | fn_lock_inverted={}\nLastKeyEvent: unix_ms={:?} | {}\nMicHealth: {} ({})\nMicLevel: {:.1} dBFS (rms={:.4} peak={:.4} frames={} non_zero={})\nSelfTest: {}\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
+            "App: LexVox v{}\nBundleId: {}\nCDHash: {}\nExecutable: {}\nMultiCopyWarning: {}\nEngine: TinyASR API v{} (rev {})\nActiveModel: {} (id={})\nPermissions: mic={} | input_monitoring={} | accessibility={}\nHotkeyTap: {} (placement={} mask={} add_mode={} run_mode={} created={} running={} enabled={} perm={} ticks={} disabled_timeout={} disabled_input={} reenable_ok={} reenable_fail={})\nHotkeyError: {}\nRawEventCounts: flags_changed={} key_down={} key_up={} fn_events={} fallback_events={} dropped_log={}\nLastRawEvent: {}\nLastKeyEvent: unix_ms={:?} | {}\nLastStateMachineTransition: {}\nRawEventLogPath: {}\nTrigger: primary={} | fallback={} | mode={:?} | hold_ms={} | fn_lock_inverted={}\nMicHealth: {} ({})\nMicLevel: {:.1} dBFS (rms={:.4} peak={:.4} frames={} non_zero={})\nSelfTest: {}\nLexicon: chinese-legal-terms@{} ({} terms / {} sectors)\nLowCPU: {}\nThreads: {}\nLogLevel: {}\nDataDir: {}\n",
             env!("CARGO_PKG_VERSION"),
             APP_BUNDLE_ID,
+            self.app_cdhash,
             self.exe_path_display,
+            self.multi_copy_warning.as_deref().unwrap_or("none"),
             tinyasr_api_version(),
             TINYASR_LOCKED_REV,
             self.active_model_label,
@@ -1219,22 +1241,36 @@ impl Shell {
             self.input_monitoring_trusted,
             self.accessibility_permission.is_granted(),
             hd.tap_state_label(),
+            hd.tap_placement,
+            hd.event_mask_desc,
+            hd.runloop_add_mode,
+            hd.runloop_run_mode,
             hd.tap_created,
             hd.tap_running,
             hd.tap_enabled,
+            hd.permission_granted,
             hd.runloop_ticks,
             hd.disabled_by_timeout_count,
             hd.disabled_by_user_input_count,
             hd.reenable_success_count,
             hd.reenable_failed_count,
             hd.last_error.as_deref().unwrap_or("none"),
+            hd.raw_flags_changed_count,
+            hd.raw_key_down_count,
+            hd.raw_key_up_count,
+            hd.fn_event_count,
+            hd.fallback_event_count,
+            hd.raw_dropped_log_count,
+            last_raw,
+            hd.last_event_unix_ms,
+            hd.last_event_summary,
+            self.snapshot.last_sm_transition,
+            hd.event_log_path.as_deref().unwrap_or("disabled"),
             self.config_store.get().listen.primary_key.label(),
             self.config_store.get().listen.fallback_key.label(),
             self.config_store.get().listen.activation_mode,
             self.config_store.get().listen.hold_threshold_ms,
             hd.fn_lock_inverted_detected,
-            hd.last_event_unix_ms,
-            hd.last_event_summary,
             mh.short_label(),
             mh.detail(),
             cur_db,
@@ -1628,6 +1664,26 @@ impl Shell {
                         to_hotkey_key(self.config_store.get().listen.primary_key),
                         to_hotkey_key(self.config_store.get().listen.fallback_key),
                     );
+                }
+                SettingAction::SwitchPrimaryTo(new_primary) => {
+                    let old_primary = self.config_store.get().listen.primary_key;
+                    self.config_store.get_mut().listen.primary_key = new_primary;
+                    if self.config_store.get().listen.fallback_key == new_primary
+                        && old_primary != new_primary
+                    {
+                        self.config_store.get_mut().listen.fallback_key = old_primary;
+                    }
+                    self.config_store.get_mut().listen.keyboard_tested = true;
+                    self.save_config();
+                    self.pipeline.cancel_keyboard_probe();
+                    self.pipeline.update_trigger_keys(
+                        to_hotkey_key(self.config_store.get().listen.primary_key),
+                        to_hotkey_key(self.config_store.get().listen.fallback_key),
+                    );
+                    self.ui_state.diag_feedback = Some((
+                        true,
+                        format!("已将主触发键切换为 {} 并重新绑定监听。", new_primary.label()),
+                    ));
                 }
                 SettingAction::SaveTriggerKeys => {
                     self.save_config();
@@ -2159,8 +2215,27 @@ impl Shell {
                     ctx.copy_text(summary);
                     self.ui_state.diag_feedback = Some((
                         true,
-                        "已复制脱敏诊断摘要到剪贴板（不含任何录音或转写内容）。".into(),
+                        "已复制脱敏诊断文本到剪贴板（不含任何录音或转写内容）。".into(),
                     ));
+                }
+                SettingAction::CopyTccResetCommand => {
+                    ctx.copy_text(
+                        "tccutil reset ListenEvent com.lexvox.app && tccutil reset Accessibility com.lexvox.app"
+                            .to_owned(),
+                    );
+                    self.ui_state.diag_feedback = Some((
+                        true,
+                        "已复制 TCC 清理命令（仅清理 com.lexvox.app 旧签名绑定，不影响其他应用）；在终端执行后重开 LexVox 并重新勾选输入监控与辅助功能即可。"
+                            .into(),
+                    ));
+                }
+                SettingAction::OpenLogsFolder => {
+                    let logs_dir = self.store_dirs.logs_dir();
+                    let _ = fs::create_dir_all(&logs_dir);
+                    if let Err(err) = platform::open_folder(&logs_dir) {
+                        self.ui_state.diag_feedback =
+                            Some((false, format!("无法打开日志目录：{err}")));
+                    }
                 }
                 SettingAction::SaveHookConfig => {
                     self.save_config();
@@ -2217,6 +2292,7 @@ impl Shell {
                 active_model_builtin: self.active_model_builtin,
                 hotkey_status_text: &self.hotkey_status_text,
                 hotkey_diagnostics: &self.snapshot.hotkey_diagnostics,
+                last_sm_transition: &self.snapshot.last_sm_transition,
                 last_self_test: self.snapshot.last_self_test.as_ref(),
                 audio_status_text: &self.audio_status_text,
                 mic_permission: self.mic_permission,
@@ -2226,6 +2302,8 @@ impl Shell {
                 mic_monitor_snapshot: &self.mic_monitor_snapshot,
                 live_audio_level,
                 bundle_id: APP_BUNDLE_ID,
+                app_cdhash: &self.app_cdhash,
+                multi_copy_warning: self.multi_copy_warning.as_deref(),
                 exe_path: &self.exe_path_display,
                 input_devices: &self.input_devices,
                 pending_queue_len: self.snapshot.pending_queue_len,
@@ -2592,9 +2670,10 @@ impl eframe::App for Shell {
         {
             if self.launch.self_test {
                 eprintln!(
-                    "[LEXVOX-DIAG] final_phase={:?} final_error={:?} hotkey_diag={:?}",
+                    "[LEXVOX-DIAG] final_phase={:?} final_error={:?} last_sm_transition=\"{}\" hotkey_diag={:?}",
                     self.snapshot.phase,
                     self.snapshot.error_message,
+                    self.snapshot.last_sm_transition,
                     self.snapshot.hotkey_diagnostics
                 );
             }

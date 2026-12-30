@@ -56,6 +56,52 @@ pub fn system_settings_url(pane: SystemSettingsPane) -> &'static str {
     }
 }
 
+/// 返回当前运行二进制的签名 CDHash 与多副本路径告警（macOS 用于快速排查 TCC 绑错旧版/多份 .app）。
+pub fn current_app_cdhash_and_copy_warning() -> (String, Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = match env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return ("未知".to_owned(), None),
+        };
+        // 若在 .app 包内运行，定位到 .app 根目录做 codesign 查询
+        let target = exe
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e == "app"))
+            .unwrap_or(exe.as_path());
+        let cdhash = Command::new("codesign")
+            .args(["-dvvv"])
+            .arg(target)
+            .output()
+            .ok()
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stderr);
+                text.lines()
+                    .find_map(|line| line.strip_prefix("CDHash=").map(|s| s.trim().to_owned()))
+            })
+            .unwrap_or_else(|| "未签名/未知".to_owned());
+
+        let target_str = target.to_string_lossy();
+        let apps_copy = Path::new("/Applications/LexVox.app");
+        let warning = if target_str.ends_with(".app")
+            && !target_str.starts_with("/Applications/LexVox.app")
+            && apps_copy.exists()
+        {
+            Some(
+                "检测到当前并非从 /Applications/LexVox.app 启动，且系统同时存在多份 LexVox.app 副本；易导致 macOS TCC 授权与运行副本错位。建议退出后仅从「应用程序/LexVox.app」启动。"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        (cdhash, warning)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ("不适用".to_owned(), None)
+    }
+}
+
 /// 激活当前应用到前台（macOS 从菜单栏托盘打开设置/诊断窗口时确保前置可见）。
 pub fn activate_app() {
     #[cfg(target_os = "macos")]
