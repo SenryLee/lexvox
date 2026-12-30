@@ -5,7 +5,7 @@ use crate::{
 use lexvox_asr::{AsrEvent, AsrModel, AsrSession, SessionOptions, Word, join_words};
 use lexvox_audio::{AudioFrame, AudioRingBuffer, TARGET_SAMPLE_RATE};
 use lexvox_hotkey::{HotkeyDiagnostics, ProbeVerdict, SyntheticFnTestReport};
-use lexvox_lexicon::PostProcessor;
+use lexvox_lexicon::{BiasSelection, PostProcessor};
 use lexvox_store::AuditRecord;
 use std::{error::Error, fmt, sync::Arc};
 
@@ -170,6 +170,10 @@ pub struct PipelineSnapshot {
     pub streaming_inserted_text: String,
     /// 本次会话已执行的区间内差量修订次数。
     pub streaming_revision_count: u64,
+    /// 本次会话因流式修订被退格并重打的字符总数（P5 指标，长句应远小于句长）。
+    pub streaming_retyped_chars: usize,
+    /// 最近一次从按键事件到达至进入聆听态（音频流+会话就绪）的耗时（ms，P5 速度指标）。
+    pub hotkey_to_listening_ms: Option<f64>,
     /// 中途切窗 / 移动光标 / 手动编辑导致安全停手时的提示。
     pub stream_guard_notice: Option<String>,
 }
@@ -179,6 +183,7 @@ pub struct DictationCoordinator<'m> {
     cfg: PipelineConfig,
     model: Option<&'m dyn AsrModel>,
     post_processor: Option<Arc<PostProcessor>>,
+    cached_bias: Option<BiasSelection>,
     session: Option<Box<dyn AsrSession + 'm>>,
     vad: EndpointDetector,
     ring: AudioRingBuffer,
@@ -206,6 +211,7 @@ impl<'m> DictationCoordinator<'m> {
             cfg,
             model,
             post_processor: None,
+            cached_bias: None,
             session: None,
             vad,
             ring: AudioRingBuffer::default_10s(),
@@ -227,8 +233,20 @@ impl<'m> DictationCoordinator<'m> {
         }
     }
 
-    /// 挂载 V3 法律词表偏置与后处理引擎（每次新建会话自动下发 ≤32 偏置短语，定稿 Commit 自动纠错润色）。
+    /// 挂载 V3 法律词表偏置与后处理引擎（预先缓存 ≤32 偏置短语，避免每次按键重扫词表）。
     pub fn with_post_processor(mut self, processor: Arc<PostProcessor>) -> Self {
+        self.cached_bias = Some(processor.select_bias_phrases());
+        self.post_processor = Some(processor);
+        self
+    }
+
+    /// 挂载已预热的后处理器与预选 32 偏置短语缓存（零按键热路径开销，P5）。
+    pub fn with_prewarmed_post_processor(
+        mut self,
+        processor: Arc<PostProcessor>,
+        cached_bias: BiasSelection,
+    ) -> Self {
+        self.cached_bias = Some(cached_bias);
         self.post_processor = Some(processor);
         self
     }
@@ -314,6 +332,8 @@ impl<'m> DictationCoordinator<'m> {
             captured_target_summary: String::new(),
             streaming_inserted_text: String::new(),
             streaming_revision_count: 0,
+            streaming_retyped_chars: 0,
+            hotkey_to_listening_ms: None,
             stream_guard_notice: None,
         }
     }
@@ -523,8 +543,16 @@ impl<'m> DictationCoordinator<'m> {
             .create_session(chosen_lang, opts)
             .map_err(|e| PipelineError::SessionCreateFailed(e.to_string()))?;
 
-        // spec §6.4：新建会话时按「用户词 → 选中板块 → 综合法律词」分层注入至多 32 条解码偏置短语。
-        if let Some(processor) = &self.post_processor {
+        // spec §6.4 + P5：使用预缓存的 ≤32 偏置短语直接注入会话，消除按键热路径词表排序开销。
+        if let Some(bias) = self.cached_bias.as_ref() {
+            if !bias.phrases.is_empty() && bias.score > 0.0 {
+                let refs = bias.as_str_refs();
+                session.set_context_phrases(&refs, bias.score);
+                self.active_bias_phrase_count = refs.len();
+            } else {
+                self.active_bias_phrase_count = 0;
+            }
+        } else if let Some(processor) = &self.post_processor {
             let bias = processor.select_bias_phrases();
             if !bias.phrases.is_empty() && bias.score > 0.0 {
                 let refs = bias.as_str_refs();

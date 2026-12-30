@@ -14,7 +14,7 @@ use lexvox_hotkey::{
     TriggerConfig, TriggerKey, TriggerStateMachine, append_event_log_lines,
 };
 use lexvox_inject::{InjectionConfig, TextInjector};
-use lexvox_lexicon::{LEXICON_VERSION, PostProcessor};
+use lexvox_lexicon::{BiasSelection, LEXICON_VERSION, PostProcessor};
 use lexvox_models::ModelSlot;
 use lexvox_store::{AudioCacheStore, AuditHistoryStore, CacheConfig, StoreDirs};
 use std::{
@@ -287,6 +287,9 @@ impl PipelineRuntime {
         let snap_bg = Arc::clone(&shared_snap);
 
         let mut post_processor = services.post_processor;
+        let mut cached_bias: Option<BiasSelection> = post_processor
+            .as_ref()
+            .map(|p| p.select_bias_phrases());
         let lexicon_version = post_processor
             .as_ref()
             .map(|p| p.lexicon_version().to_owned())
@@ -318,6 +321,7 @@ impl PipelineRuntime {
                 let mut pending_queue = PendingCommitQueue::new();
                 let mut last_snap = snap_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut last_diag_sync = Instant::now();
+                let mut idle_ticks: u64 = 0;
                 let mut meta = RuntimeMeta {
                     hotkey_status_text: hotkey.live_status().summary(),
                     hotkey_diagnostics: initial_diag,
@@ -330,6 +334,7 @@ impl PipelineRuntime {
                     last_cache_error: None,
                     model_loading: false,
                     model_failure_detail: None,
+                    hotkey_to_listening_ms: None,
                 };
                 let sm_log_path = hotkey.event_log_path().map(std::path::Path::to_path_buf);
 
@@ -357,6 +362,7 @@ impl PipelineRuntime {
                     snap.cache_generation = meta.cache_generation;
                     snap.audit_generation = meta.audit_generation;
                     snap.last_cache_error = meta.last_cache_error.clone();
+                    snap.hotkey_to_listening_ms = meta.hotkey_to_listening_ms;
                     if snap != last_snap {
                         last_snap = snap.clone();
                         *snap_bg.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
@@ -459,6 +465,7 @@ impl PipelineRuntime {
                                 need_publish_idle = true;
                             }
                             PipelineCommand::UpdatePostProcessor(proc_arc) => {
+                                cached_bias = Some(proc_arc.select_bias_phrases());
                                 post_processor = Some(proc_arc);
                             }
                             PipelineCommand::UpdateCacheConfig(cfg) => {
@@ -569,10 +576,18 @@ impl PipelineRuntime {
                         publish(&meta, snap);
                     }
 
-                    // 2. 等待热键事件（短超时便于响应关闭、宽限期定时器与键盘探测倒计时）
+                    // 2. 等待热键事件（闲置自适应退避：活跃/探测期 20ms，深度静置退避至 1000ms，
+                    //    物理热键到达仍通过 blocking channel <0.1ms 即刻唤醒，消除 50Hz 空转）
                     let mut action = None;
                     let mut trigger_event_desc: Option<String> = None;
-                    if let Some(ev) = hotkey.recv_timeout(Duration::from_millis(20)) {
+                    let mut trigger_arrived_at: Option<Instant> = None;
+                    if need_publish_idle {
+                        idle_ticks = 0;
+                    }
+                    let wait_ms = compute_idle_wait_ms(meta.active_probe.is_some(), idle_ticks);
+                    if let Some(ev) = hotkey.recv_timeout(Duration::from_millis(wait_ms)) {
+                        idle_ticks = 0;
+                        trigger_arrived_at = Some(Instant::now());
                         if let Some((probe, _, _)) = meta.active_probe.as_mut() {
                             probe.feed(&ev);
                             record_sm(
@@ -628,8 +643,11 @@ impl PipelineRuntime {
                     }
 
                     if action != Some(TriggerAction::StartListening) {
+                        idle_ticks = idle_ticks.saturating_add(1);
                         continue;
                     }
+                    idle_ticks = 0;
+                    let start_wall = trigger_arrived_at.unwrap_or_else(Instant::now);
 
                     // 3. 拿到当前活动模型句柄（若冷启动模型仍在后台加载，短暂等待至多 4 秒无缝衔接，杜绝瞬时误报无模型）
                     let mut active = model_slot.current();
@@ -677,7 +695,15 @@ impl PipelineRuntime {
                         active.as_ref().map(|a| a.model.as_ref());
                     let mut coord = DictationCoordinator::new(model_ref, pipeline_cfg.clone());
                     if let Some(proc_arc) = &post_processor {
-                        coord = coord.with_post_processor(Arc::clone(proc_arc));
+                        if let Some(bias) = cached_bias.clone() {
+                            coord =
+                                coord.with_prewarmed_post_processor(Arc::clone(proc_arc), bias);
+                        } else {
+                            let bias = proc_arc.select_bias_phrases();
+                            cached_bias = Some(bias.clone());
+                            coord =
+                                coord.with_prewarmed_post_processor(Arc::clone(proc_arc), bias);
+                        }
                     }
                     let start_ms = epoch.elapsed().as_millis() as u64;
 
@@ -765,12 +791,15 @@ impl PipelineRuntime {
                         }
                     };
 
+                    let hk_ms = start_wall.elapsed().as_secs_f64() * 1000.0;
+                    meta.hotkey_to_listening_ms = Some(hk_ms);
                     record_sm(
                         &mut meta,
                         format!(
-                            "Idle -> Listening（已开录，触发：{}，音频源：{}）",
+                            "Idle -> Listening（已开录，触发：{}，音频源：{}，首响应 {:.1}ms）",
                             trigger_event_desc.as_deref().unwrap_or("Trigger"),
-                            source.device_name()
+                            source.device_name(),
+                            hk_ms
                         ),
                     );
 
@@ -789,6 +818,7 @@ impl PipelineRuntime {
                     let mut stop_reason: Option<FinalizeReason> = None;
                     let mut cancelled = false;
                     let mut cached_samples: Vec<f32> = Vec::new();
+                    let mut last_audio_wall = Instant::now();
                     while coord.phase() == PipelinePhase::Listening {
                         while let Ok(cmd) = cmd_rx.try_recv() {
                             match cmd {
@@ -811,6 +841,7 @@ impl PipelineRuntime {
                                     pipeline_cfg = cfg;
                                 }
                                 PipelineCommand::UpdatePostProcessor(proc_arc) => {
+                                    cached_bias = Some(proc_arc.select_bias_phrases());
                                     post_processor = Some(proc_arc);
                                 }
                                 PipelineCommand::UpdateCacheConfig(cfg) => {
@@ -909,6 +940,17 @@ impl PipelineRuntime {
 
                         match stream.recv_frame(Duration::from_millis(15)) {
                             Ok(Some(frame)) => {
+                                // 系统睡眠/锁屏唤醒防护：若两帧音频之间实际间隔超过 30 秒，安全收尾避免残留挂起会话
+                                if last_audio_wall.elapsed() > Duration::from_secs(30) {
+                                    record_sm(
+                                        &mut meta,
+                                        "Listening -> Processing（检测到系统休眠/锁屏恢复，自动安全收尾）"
+                                            .to_owned(),
+                                    );
+                                    stop_reason = Some(FinalizeReason::ManualStop);
+                                    break;
+                                }
+                                last_audio_wall = Instant::now();
                                 if cache_cfg.enabled {
                                     cached_samples.extend_from_slice(&frame.samples);
                                 }
@@ -923,11 +965,11 @@ impl PipelineRuntime {
                                     meta.audit_generation = meta.audit_generation.wrapping_add(1);
                                 }
                                 let mut snap = coord.snapshot();
-                                // 流式 partial 增量直入当前聚焦输入框光标处（仅 Keystroke 模式，区间内安全修订）
+                                // P5 流式节流合批 + 不稳定尾部暂缓 + 防整段刷新守卫直入光标处
                                 if !snap.preview_text.is_empty()
                                     && let Some(disp) = dispatcher.as_mut()
                                     && let Err(stream_err) =
-                                        disp.sync_streaming_partial(&snap.preview_text)
+                                        disp.sync_streaming_partial_throttled(&snap.preview_text)
                                 {
                                     record_sm(
                                         &mut meta,
@@ -1090,6 +1132,23 @@ struct RuntimeMeta {
     last_cache_error: Option<String>,
     model_loading: bool,
     model_failure_detail: Option<String>,
+    hotkey_to_listening_ms: Option<f64>,
+}
+
+/// 闲置态管线线程自适应退避等待时长（ms，纯函数便于单测）：
+/// - 键盘探测期或刚结束活动的前 20 轮保持 20ms 高响应；
+/// - 连续无事件时逐级退避至 100ms → 300ms → 1000ms（闲置唤醒由 3000 次/分压降至 ~60 次/分，
+///   物理热键仍由阻塞 channel <0.1ms 即刻唤醒）。
+pub fn compute_idle_wait_ms(probe_active: bool, idle_ticks: u64) -> u64 {
+    if probe_active || idle_ticks < 20 {
+        20
+    } else if idle_ticks < 40 {
+        100
+    } else if idle_ticks < 60 {
+        300
+    } else {
+        1_000
+    }
 }
 
 fn describe_raw_event(ev: RawKeyEvent) -> String {
@@ -1180,6 +1239,7 @@ fn apply_queue_and_dispatch_state(
         snap.captured_target_summary = disp.captured_target_summary();
         snap.streaming_inserted_text = disp.streaming_inserted_text().to_owned();
         snap.streaming_revision_count = disp.streaming_revision_count();
+        snap.streaming_retyped_chars = disp.streaming_retyped_chars();
         snap.stream_guard_notice = disp.last_guard_notice().map(str::to_owned);
     }
 

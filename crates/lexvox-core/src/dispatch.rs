@@ -19,9 +19,19 @@ pub struct DrainSummary {
     pub remaining: usize,
 }
 
-/// 串行上屏调度器（支持 2026-12-30 流式直入输入框 + 区间内安全差量修订，同时保留队列重试与四文本审计）：
-/// - `Keystroke` 模式下：partial 文本实时流式差量写入当前聚焦输入框，定稿纠错在「本会话已插入区间」内原位替换，
-///   严禁删除区间外任何字符；一旦检测到切换应用、移动光标、进入密码框或手动键入，立即安全收尾停止注入；
+/// P5 流式合批节流间隔（ms，120–200ms 区间取 140ms 兼顾跟手与低抖动）。
+const STREAM_PARTIAL_THROTTLE_MS: u64 = 140;
+/// P5 不稳定尾部暂缓落字字符数（末尾 1–2 个声学未定格字暂不落键，待连续一致或超时再落，减少退格闪烁）。
+const UNSTABLE_TAIL_CHARS: usize = 2;
+/// 尾部在无新变化超过该时长后自动定格落字（ms）。
+const TAIL_STABILIZE_MS: u64 = 260;
+/// 内存中仅常驻最近 100 条审计记录（完整 5000 条持久化在 JSONL 磁盘），控制闲置常驻内存。
+const MAX_IN_MEMORY_AUDIT_RECORDS: usize = 100;
+
+/// 串行上屏调度器（支持 2026-12-30 流式直入输入框 + P5 节流合批/最小差量修订 + 四文本审计）：
+/// - `Keystroke` 模式下：partial 文本经 140ms 合批与不稳定尾部暂缓后按最小公共前缀差量写入当前聚焦输入框，
+///   严禁整段删了重打，严禁删除区间外任何字符；定稿纠错在「本会话已插入区间」内原位替换完成；
+///   一旦检测到切换应用、移动光标、进入密码框或手动键入，立即安全收尾停止注入；
 /// - `ClipboardPaste` 模式下：不在 partial 阶段伪装流式，定稿后经剪贴板保存/粘贴/恢复路径整句送入；
 /// - 失败时保留队头（若未曾流式插入）或保留既有屏幕文本不强改，并暴露清晰错误原因。
 pub struct InjectionDispatcher {
@@ -43,6 +53,13 @@ pub struct InjectionDispatcher {
     last_captured_target: Option<TargetAppInfo>,
     /// 中途切窗 / 移动光标 / 手动编辑导致安全停手时的说明。
     last_guard_notice: Option<String>,
+    /// P5 节流合批状态：上次实际发键时间、上次收到的原始 partial 及其到达时间。
+    last_partial_emit_at: Option<Instant>,
+    last_raw_partial: String,
+    last_raw_partial_at: Option<Instant>,
+    /// 本次会话累计修订次数与重打字数快照（即使会话结束释放 active_span 后也保留供诊断显示）。
+    last_session_revisions: u64,
+    last_session_retyped_chars: usize,
 }
 
 impl InjectionDispatcher {
@@ -68,6 +85,11 @@ impl InjectionDispatcher {
             active_span: None,
             last_captured_target: None,
             last_guard_notice: None,
+            last_partial_emit_at: None,
+            last_raw_partial: String::new(),
+            last_raw_partial_at: None,
+            last_session_revisions: 0,
+            last_session_retyped_chars: 0,
         }
     }
 
@@ -161,7 +183,14 @@ impl InjectionDispatcher {
         self.active_span
             .as_ref()
             .map(SessionSpanTracker::revision_count)
-            .unwrap_or(0)
+            .unwrap_or(self.last_session_revisions)
+    }
+
+    pub fn streaming_retyped_chars(&self) -> usize {
+        self.active_span
+            .as_ref()
+            .map(SessionSpanTracker::retyped_chars)
+            .unwrap_or(self.last_session_retyped_chars)
     }
 
     pub fn audit_records(&self) -> &[AuditRecord] {
@@ -210,11 +239,29 @@ impl InjectionDispatcher {
         }
 
         self.active_span = Some(SessionSpanTracker::start_session(target.clone()));
+        self.last_partial_emit_at = None;
+        self.last_raw_partial.clear();
+        self.last_raw_partial_at = None;
+        self.last_session_revisions = 0;
+        self.last_session_retyped_chars = 0;
         Ok(target)
     }
 
-    /// 流式同步当前 partial 文本到目标输入框光标处（仅在 `Keystroke` 模式执行，严守区间不变量）。
+    /// 立即同步 partial 文本到目标框（供确定性单测与收尾直接调用）。
     pub fn sync_streaming_partial(&mut self, partial_text: &str) -> Result<bool, String> {
+        self.sync_streaming_partial_inner(partial_text, true)
+    }
+
+    /// P5 节流合批 + 不稳定尾部暂缓 + 防整段刷新守卫的流式 partial 同步（实时听写主链路）。
+    pub fn sync_streaming_partial_throttled(&mut self, partial_text: &str) -> Result<bool, String> {
+        self.sync_streaming_partial_inner(partial_text, false)
+    }
+
+    fn sync_streaming_partial_inner(
+        &mut self,
+        partial_text: &str,
+        force_immediate: bool,
+    ) -> Result<bool, String> {
         if self.injection_cfg.mode != InjectionMode::Keystroke {
             return Ok(false);
         }
@@ -225,14 +272,63 @@ impl InjectionDispatcher {
             return Ok(false);
         }
 
+        let now = Instant::now();
+        let target_text: String = if force_immediate {
+            partial_text.to_owned()
+        } else {
+            let changed_from_prev = partial_text != self.last_raw_partial;
+            if changed_from_prev {
+                self.last_raw_partial_at = Some(now);
+            }
+            // 合批节流：距上次落键不足 140ms 时先合批，避免每帧触发退格/键入抖动
+            if let Some(last_emit) = self.last_partial_emit_at
+                && now.duration_since(last_emit) < Duration::from_millis(STREAM_PARTIAL_THROTTLE_MS)
+            {
+                if changed_from_prev {
+                    self.last_raw_partial = partial_text.to_owned();
+                }
+                return Ok(false);
+            }
+
+            // 不稳定尾部暂缓：尾部 1–2 个声学未定格字符在刚变动且未连续一致时暂不落字，
+            // 待下一次 partial 确认或超过 260ms 静止后再自然补齐
+            let stable = compute_stable_partial_prefix(
+                &self.last_raw_partial,
+                partial_text,
+                !changed_from_prev
+                    && self
+                        .last_raw_partial_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(TAIL_STABILIZE_MS)),
+            );
+            if changed_from_prev {
+                self.last_raw_partial = partial_text.to_owned();
+            }
+            stable
+        };
+
+        if target_text.is_empty() {
+            return Ok(false);
+        }
+
         let live = self.injector.capture_target();
         if let Err(reason) = tracker.verify_live_target(live.as_ref()) {
             self.last_guard_notice = Some(reason);
             return Ok(false);
         }
 
-        let diff = tracker.plan_update(partial_text);
+        let diff = tracker.plan_update(&target_text);
         if diff.is_noop() {
+            return Ok(false);
+        }
+
+        // P5 防整段大段刷新守卫：流式中间态若引擎突然在句首插入书名号/标点导致需回删超过 6 字且超过已写文本一半，
+        // 不在句中做破坏性整段删改，而是保留既有前缀继续平滑等待定稿时一次性完成精准原位替换。
+        let inserted_len = tracker.inserted_char_count();
+        if !force_immediate
+            && inserted_len >= 8
+            && diff.delete_chars > 6
+            && diff.delete_chars.saturating_mul(2) > inserted_len
+        {
             return Ok(false);
         }
 
@@ -243,7 +339,10 @@ impl InjectionDispatcher {
         ) {
             Ok(_) => {
                 let live_after = self.injector.capture_target();
-                tracker.record_applied(partial_text, live_after.as_ref());
+                tracker.record_applied_diff(&target_text, &diff, live_after.as_ref());
+                self.last_session_revisions = tracker.revision_count();
+                self.last_session_retyped_chars = tracker.retyped_chars();
+                self.last_partial_emit_at = Some(now);
                 self.last_error = None;
                 Ok(true)
             }
@@ -341,8 +440,12 @@ impl InjectionDispatcher {
             match apply_res {
                 Ok(()) => {
                     let live_after = self.injector.capture_target();
-                    tracker.record_applied(&final_text, live_after.as_ref());
+                    tracker.record_applied_diff(&final_text, &diff, live_after.as_ref());
+                    self.last_session_revisions = tracker.revision_count();
+                    self.last_session_retyped_chars = tracker.retyped_chars();
                     tracker.seal_current_span(live_after.as_ref());
+                    self.last_raw_partial.clear();
+                    self.last_partial_emit_at = None;
 
                     let item = queue.pop_next().expect("刚 peek 到的队头必然存在");
                     let record = AuditRecord {
@@ -489,7 +592,35 @@ impl InjectionDispatcher {
             record
         };
         self.audit_records.push(saved);
+        if self.audit_records.len() > MAX_IN_MEMORY_AUDIT_RECORDS {
+            let drain = self.audit_records.len() - MAX_IN_MEMORY_AUDIT_RECORDS;
+            self.audit_records.drain(..drain);
+        }
     }
+}
+
+/// 计算流式 partial 的稳定可落字前缀（P5 不稳定尾部暂缓落字，纯函数便于单测）：
+/// - 若已静止定格或短于 3 字，直接全量输出；
+/// - 否则取 `max(与上一次 partial 的公共前缀, 当前长度 - UNSTABLE_TAIL_CHARS)`，
+///   既保证新话稳定生长，又避免末尾 1–2 个声学摇摆字反复打了又删。
+pub fn compute_stable_partial_prefix(
+    prev_raw: &str,
+    cur_raw: &str,
+    tail_stabilized: bool,
+) -> String {
+    let cur_chars: Vec<char> = cur_raw.chars().collect();
+    if tail_stabilized || cur_chars.len() <= UNSTABLE_TAIL_CHARS {
+        return cur_raw.to_owned();
+    }
+    let prev_chars: Vec<char> = prev_raw.chars().collect();
+    let lcp = prev_chars
+        .iter()
+        .zip(cur_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let holdback_len = cur_chars.len().saturating_sub(UNSTABLE_TAIL_CHARS);
+    let keep = lcp.max(holdback_len).min(cur_chars.len());
+    cur_chars[..keep].iter().collect()
 }
 
 /// 执行用户本地转写脚本（spec §7.4 transcription hook）：stdin 传入文本、stdout 读回，超时或失败回退原文。

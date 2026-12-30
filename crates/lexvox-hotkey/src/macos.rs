@@ -566,7 +566,8 @@ pub fn start_listener(
             let mut log_batch: Vec<String> = Vec::with_capacity(32);
             while !stop_thread.load(Ordering::Relaxed) {
                 unsafe {
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+                    // 事件驱动阻塞等待：任一按键源触发即刻返回（<0.1ms 延迟），闲置时每 2 秒仅唤醒一次做健康保活。
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.0, true);
                 }
                 loop_iter = loop_iter.saturating_add(1);
 

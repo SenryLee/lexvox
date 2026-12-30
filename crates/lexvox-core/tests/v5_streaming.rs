@@ -431,3 +431,29 @@ fn runtime_waits_for_cold_model_load_and_dismiss_error_resets_to_idle() {
     handle.shutdown();
     err_handle.shutdown();
 }
+
+#[test]
+fn p5_stable_partial_prefix_and_idle_backoff_behave_as_specified() {
+    use lexvox_core::{compute_idle_wait_ms, compute_stable_partial_prefix};
+
+    // 1. 不稳定尾部暂缓：刚新长出的末尾 2 字暂缓落键，连续一致后立即释放，定格后全量释放
+    assert_eq!(
+        compute_stable_partial_prefix("根据民法", "根据民法典第", false),
+        "根据民法"
+    );
+    assert_eq!(
+        compute_stable_partial_prefix("根据民法典第", "根据民法典第三百五", false),
+        "根据民法典第三"
+    );
+    assert_eq!(
+        compute_stable_partial_prefix("根据民法典第三百五", "根据民法典第三百五", true),
+        "根据民法典第三百五"
+    );
+
+    // 2. 闲置退避：活跃/探测期保持 20ms，深度闲置平滑退避到 1000ms（50Hz -> 1Hz）
+    assert_eq!(compute_idle_wait_ms(true, 100), 20);
+    assert_eq!(compute_idle_wait_ms(false, 0), 20);
+    assert_eq!(compute_idle_wait_ms(false, 25), 100);
+    assert_eq!(compute_idle_wait_ms(false, 45), 300);
+    assert_eq!(compute_idle_wait_ms(false, 80), 1_000);
+}

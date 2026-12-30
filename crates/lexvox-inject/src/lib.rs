@@ -21,6 +21,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// 光标坐标来源（P3 要求在诊断中明确标注来源：精确 AX 光标、Web 文本标记、控件框或鼠标回退）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaretSource {
+    #[default]
+    AxBoundsForRange,
+    AxTextMarkerBounds,
+    AxElementBounds,
+    MouseCursor,
+}
+
+impl CaretSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AxBoundsForRange => "AXBoundsForRange（精确光标）",
+            Self::AxTextMarkerBounds => "AXBoundsForTextMarkerRange（Web/富文本光标）",
+            Self::AxElementBounds => "AXElementBounds（输入框边界）",
+            Self::MouseCursor => "MouseCursor（鼠标回退）",
+        }
+    }
+}
+
 /// 屏幕坐标系下的光标/编辑区矩形（逻辑点，左上角为原点，与 egui `OuterPosition` 一致）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CaretRect {
@@ -28,6 +49,7 @@ pub struct CaretRect {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub source: CaretSource,
 }
 
 /// 开始聆听或轮询光标时捕获的目标应用与编辑区快照（供防串扰校验、光标跟随与诊断留痕）。
@@ -62,7 +84,14 @@ impl TargetAppInfo {
             None => "caret=unknown".to_owned(),
         };
         let rect = match self.caret_rect {
-            Some(r) => format!("pos=({:.0},{:.0} {:.0}x{:.0})", r.x, r.y, r.width, r.height),
+            Some(r) => format!(
+                "pos=({:.0},{:.0} {:.0}x{:.0}, src={})",
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                r.source.label()
+            ),
             None => "pos=unknown".to_owned(),
         };
         format!(
@@ -115,8 +144,10 @@ pub struct SessionSpanTracker {
     inserted_text: String,
     /// 本次听写累计已锁定的历史句子数（历史句子永不再被后续修订回删）。
     committed_spans: usize,
-    /// 累计执行的区间修订次数。
+    /// 累计执行的区间修订次数（含退格修改）。
     revision_count: u64,
+    /// 累计因修订而被退格并重打的字符数（P5 指标：长句中应远小于总句长）。
+    retyped_chars: usize,
     /// 若中途发生切窗、移光标或手打导致安全收尾，记录具体原因并不再向任何目标发送事件。
     aborted_reason: Option<String>,
 }
@@ -132,6 +163,7 @@ impl SessionSpanTracker {
             inserted_text: String::new(),
             committed_spans: 0,
             revision_count: 0,
+            retyped_chars: 0,
             aborted_reason: None,
         }
     }
@@ -156,6 +188,10 @@ impl SessionSpanTracker {
         self.revision_count
     }
 
+    pub fn retyped_chars(&self) -> usize {
+        self.retyped_chars
+    }
+
     pub fn aborted_reason(&self) -> Option<&str> {
         self.aborted_reason.as_deref()
     }
@@ -171,6 +207,10 @@ impl SessionSpanTracker {
     }
 
     /// 在执行每一次流式增量写入或定稿原位替换前检查目标焦点与光标，防止切窗/移光标/手打串扰。
+    ///
+    /// 注意：macOS `CGEventPost` 为异步队列投递，目标应用主线程消化键盘事件可能有数毫秒延迟；
+    /// 因此容忍当前光标处于本会话已写区间 `[anchor, expected]` 内的在途追赶态，仅在用户切窗、
+    /// 选中非空文本、或将光标跳出本会话区间（`< anchor` 或 `> expected + 2`）时判定人工干预并安全停手。
     pub fn verify_live_target(&mut self, live: Option<&TargetAppInfo>) -> Result<(), String> {
         if let Some(reason) = &self.aborted_reason {
             return Err(reason.clone());
@@ -202,18 +242,21 @@ impl SessionSpanTracker {
                 self.aborted_reason = Some(msg.clone());
                 return Err(msg);
             }
-            // 仅在已经写入过内容且目标提供有效 AXSelectedTextRange 时校验光标偏移；
-            // 若用户中途点击别处移动光标、选中一段文字或手动键入，立即安全停手，绝不回删错位文本。
             if !self.inserted_text.is_empty()
-                && let (Some(expected), Some((loc, len))) =
-                    (self.expected_caret_utf16(), live.selected_range)
-                && (loc != expected || len != 0)
+                && let (Some(anchor), Some(expected), Some((loc, len))) = (
+                    self.anchor_utf16,
+                    self.expected_caret_utf16(),
+                    live.selected_range,
+                )
             {
-                let msg = format!(
-                    "检测到光标移动或手动编辑（预期偏移 {expected}，当前 {loc}+{len}），已保留已输入文本并安全停止后续注入。"
-                );
-                self.aborted_reason = Some(msg.clone());
-                return Err(msg);
+                let moved_outside = len != 0 || loc < anchor || loc > expected.saturating_add(2);
+                if moved_outside {
+                    let msg = format!(
+                        "检测到光标移动或手动编辑（本句区间 [{anchor}..={expected}]，当前 {loc}+{len}），已保留已输入文本并安全停止后续注入。"
+                    );
+                    self.aborted_reason = Some(msg.clone());
+                    return Err(msg);
+                }
             }
         }
         Ok(())
@@ -224,14 +267,26 @@ impl SessionSpanTracker {
         compute_in_span_diff(&self.inserted_text, next_text)
     }
 
-    /// 差量注入成功后同步更新本区间文本记录与锚点。
-    pub fn record_applied(&mut self, next_text: &str, live_after: Option<&TargetAppInfo>) {
+    /// 差量注入成功后同步更新本区间文本记录、重打字数统计与初始锚点（已有有效锚点不再被在途延迟覆盖）。
+    pub fn record_applied_diff(
+        &mut self,
+        next_text: &str,
+        diff: &StreamingDiff,
+        live_after: Option<&TargetAppInfo>,
+    ) {
         if self.inserted_text != next_text {
             self.revision_count += 1;
+            if diff.delete_chars > 0 {
+                self.retyped_chars = self
+                    .retyped_chars
+                    .saturating_add(diff.delete_chars)
+                    .saturating_add(diff.insert_text.chars().count());
+            }
             self.inserted_text = next_text.to_owned();
         }
-        // 首次写入后若先前无锚点（或选区被替换），可根据写后实际光标反推精确锚点。
-        if let Some(after) = live_after
+        // 仅当起录时尚未拿到锚点时，才根据写后实际光标反推一次初始锚点，防止异步 HID 延迟倒灌破坏既有锚点。
+        if self.anchor_utf16.is_none()
+            && let Some(after) = live_after
             && let Some((loc, 0)) = after.selected_range
         {
             let utf16_len = self.inserted_text.encode_utf16().count();
@@ -239,6 +294,11 @@ impl SessionSpanTracker {
                 self.anchor_utf16 = Some(loc - utf16_len);
             }
         }
+    }
+
+    pub fn record_applied(&mut self, next_text: &str, live_after: Option<&TargetAppInfo>) {
+        let diff = compute_in_span_diff(&self.inserted_text, next_text);
+        self.record_applied_diff(next_text, &diff, live_after);
     }
 
     /// 当前句已定稿并完成原位纠错后，推进区间起点以迎接同一录音中的下一句，永不回删已锁定句子。
@@ -352,7 +412,7 @@ pub fn request_accessibility_permission() -> bool {
     }
 }
 
-/// 查询当前前台目标应用、聚焦控件角色、选区偏移与光标屏幕位置（供小 mic 窗跟随与防串扰）。
+/// 查询当前前台目标应用、聚焦控件角色与选区偏移（仅在开始聆听与上屏防串扰校验时按需读取，绝不后台轮询）。
 pub fn query_frontmost_target() -> Option<TargetAppInfo> {
     #[cfg(target_os = "macos")]
     {

@@ -13,7 +13,9 @@ pub mod queue;
 pub mod runtime;
 pub mod vad;
 
-pub use dispatch::{DrainSummary, InjectionDispatcher, run_transcription_hook};
+pub use dispatch::{
+    DrainSummary, InjectionDispatcher, compute_stable_partial_prefix, run_transcription_hook,
+};
 pub use pipeline::{
     DictationCoordinator, HARD_DURATION_LIMIT_SECS, PipelineConfig, PipelineError, PipelinePhase,
     PipelineSnapshot, PreviewDisplayMode, SOFT_DURATION_LIMIT_SECS, SOFT_LIMIT_WARNING_SECS,
@@ -22,6 +24,7 @@ pub use pipeline::{
 pub use queue::{FinalizeReason, PendingCommitQueue, PendingUtterance};
 pub use runtime::{
     AudioSourceFactory, PipelineCommand, PipelineHandle, PipelineRuntime, RuntimeServices,
+    compute_idle_wait_ms,
 };
 pub use vad::{
     AUTO_STOP_SILENCE_MS, EOU_CONFIDENCE_THRESHOLD, EndpointDetector, EndpointSignal, PRE_ROLL_MS,

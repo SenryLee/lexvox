@@ -9,8 +9,8 @@
 //! - 权限与安全护栏：`AXIsProcessTrusted()` + `IsSecureEventInputEnabled()` + 密码框/终端识别。
 
 use crate::{
-    CaretRect, InjectError, InjectOutcome, InjectionConfig, InjectionMode, PermissionStatus,
-    TargetAppInfo, split_utf16_chunks,
+    CaretRect, CaretSource, InjectError, InjectOutcome, InjectionConfig, InjectionMode,
+    PermissionStatus, TargetAppInfo, split_utf16_chunks,
 };
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -223,7 +223,7 @@ fn is_terminal_bundle(bundle_id: &str) -> bool {
         .any(|b| b.eq_ignore_ascii_case(bundle_id))
 }
 
-/// 查询当前 macOS 前台应用、聚焦控件、选区偏移与光标屏幕位置（用于小 mic 窗跟随与防串扰校验）。
+/// 查询当前 macOS 前台应用、聚焦控件与选区偏移（仅在开始聆听与上屏防串扰校验时按需读取，绝不后台轮询）。
 pub fn query_frontmost_target() -> Option<TargetAppInfo> {
     let (mut pid, app_name, bundle_id) = query_frontmost_app_via_workspace();
     let secure_event = is_secure_input_enabled();
@@ -279,7 +279,7 @@ pub fn query_frontmost_target() -> Option<TargetAppInfo> {
             info.is_secure_field = true;
         }
 
-        // 读取当前光标 UTF-16 选区范围，并查询精确光标屏幕坐标 AXBoundsForRange
+        // 优先级 1：读取标准文本控件的 AXSelectedTextRange + AXBoundsForRange（精确光标坐标）
         let range_val = copy_ax_attr(focused, c"AXSelectedTextRange");
         if !range_val.is_null() {
             let mut range = CFRange::default();
@@ -302,13 +302,16 @@ pub fn query_frontmost_target() -> Option<TargetAppInfo> {
                     (&raw mut rect).cast::<c_void>(),
                 ) && rect.origin.x.is_finite()
                     && rect.origin.y.is_finite()
-                    && (rect.size.height > 0.0 || rect.origin.x > 0.0 || rect.origin.y > 0.0)
+                    && rect.size.height > 0.0
+                    && rect.size.height <= 180.0
+                    && (rect.origin.x > 0.0 || rect.origin.y > 0.0)
                 {
                     info.caret_rect = Some(CaretRect {
                         x: rect.origin.x,
                         y: rect.origin.y,
                         width: rect.size.width.max(2.0),
                         height: rect.size.height.max(16.0),
+                        source: CaretSource::AxBoundsForRange,
                     });
                 }
                 CFRelease(bounds_val);
@@ -316,7 +319,39 @@ pub fn query_frontmost_target() -> Option<TargetAppInfo> {
             CFRelease(range_val);
         }
 
-        // 若目标控件不提供 AXBoundsForRange（部分 Electron/Web 文本框），回退到聚焦控件边框
+        // 优先级 2：WebKit / Safari / Electron 富文本编辑器常用 AXSelectedTextMarkerRange + AXBoundsForTextMarkerRange
+        if info.caret_rect.is_none() {
+            let marker_range = copy_ax_attr(focused, c"AXSelectedTextMarkerRange");
+            if !marker_range.is_null() {
+                let bounds_val =
+                    copy_ax_param_attr(focused, c"AXBoundsForTextMarkerRange", marker_range);
+                if !bounds_val.is_null() {
+                    let mut rect = CGRect::default();
+                    if AXValueGetValue(
+                        bounds_val,
+                        K_AX_VALUE_TYPE_CGRECT,
+                        (&raw mut rect).cast::<c_void>(),
+                    ) && rect.origin.x.is_finite()
+                        && rect.origin.y.is_finite()
+                        && rect.size.height > 0.0
+                        && rect.size.height <= 180.0
+                        && (rect.origin.x > 0.0 || rect.origin.y > 0.0)
+                    {
+                        info.caret_rect = Some(CaretRect {
+                            x: rect.origin.x,
+                            y: rect.origin.y,
+                            width: rect.size.width.max(2.0),
+                            height: rect.size.height.max(16.0),
+                            source: CaretSource::AxTextMarkerBounds,
+                        });
+                    }
+                    CFRelease(bounds_val);
+                }
+                CFRelease(marker_range);
+            }
+        }
+
+        // 优先级 3：紧凑输入框控件边框（拒绝超大整窗容器，防止 Electron/聊天大框把 mic 图标拉到屏幕中间）
         if info.caret_rect.is_none() {
             let pos_val = copy_ax_attr(focused, c"AXPosition");
             let size_val = copy_ax_attr(focused, c"AXSize");
@@ -325,14 +360,16 @@ pub fn query_frontmost_target() -> Option<TargetAppInfo> {
                 let mut sz = CGSize::default();
                 if AXValueGetValue(pos_val, K_AX_VALUE_TYPE_CGPOINT, (&raw mut pt).cast())
                     && AXValueGetValue(size_val, K_AX_VALUE_TYPE_CGSIZE, (&raw mut sz).cast())
-                    && sz.width > 4.0
-                    && sz.height > 4.0
+                    && sz.width > 12.0
+                    && sz.height > 12.0
+                    && !(sz.width > 760.0 && sz.height > 320.0)
                 {
                     info.caret_rect = Some(CaretRect {
                         x: pt.x,
                         y: pt.y,
                         width: sz.width,
                         height: sz.height,
+                        source: CaretSource::AxElementBounds,
                     });
                 }
             }
@@ -574,6 +611,8 @@ pub fn apply_streaming_diff(
                 }
             }
         }
+        // 给目标应用主 RunLoop 预留极短落键时间，避免紧随其后的 AXSelectedTextRange 读到未消化完的滞后偏移
+        thread::sleep(Duration::from_millis(14));
         Ok(InjectOutcome {
             mode_used: cfg.mode,
             char_count: insert_text.chars().count(),
